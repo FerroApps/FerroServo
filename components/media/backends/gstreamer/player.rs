@@ -24,8 +24,11 @@ use servo_media_player::audio::AudioRenderer;
 use servo_media_player::context::PlayerGLContext;
 use servo_media_player::metadata::Metadata;
 use servo_media_player::video::VideoFrameRenderer;
+use servo_media_mse::engine::EngineError;
+use servo_media_mse::{InitSegment, Time, seconds_to_time, time_to_seconds};
 use servo_media_player::{
-    PlaybackState, Player, PlayerError, PlayerEvent, SeekLock, SeekLockMsg, StreamType,
+    MseAppendResult, MseError, MseInitSegment, MseSourceBufferId, MseTrackInfo, PlaybackState,
+    Player, PlayerError, PlayerEvent, SeekLock, SeekLockMsg, StreamType,
 };
 use servo_media_streams::registry::{MediaStreamId, get_stream};
 use servo_media_traits::{BackendMsg, ClientContextId, MediaInstance};
@@ -33,6 +36,7 @@ use servo_media_traits::{BackendMsg, ClientContextId, MediaInstance};
 use super::BACKEND_BASE_TIME;
 use crate::media_stream::GStreamerMediaStream;
 use crate::media_stream_source::{ServoMediaStreamSrc, register_servo_media_stream_src};
+use crate::mse_source::{MseShared, ServoMseSrc, register_servo_mse_src};
 use crate::render::GStreamerRender;
 use crate::source::{ServoSrc, register_servo_src};
 
@@ -122,6 +126,7 @@ impl AsRef<[f32]> for GStreamerAudioChunk {
 enum PlayerSource {
     Seekable(ServoSrc),
     Stream(ServoMediaStreamSrc),
+    MediaSource(ServoMseSrc),
 }
 
 impl MallocSizeOf for PlayerSource {
@@ -157,6 +162,9 @@ struct PlayerInner {
     enough_data: Arc<AtomicBool>,
     /// To allow teardown to free seek_data that is waiting for the script thread.
     seek_lock: Option<SeekLock>,
+    /// The media source engine, for `StreamType::MediaSource` players.
+    #[ignore_malloc_size_of = "Shared with the media source element"]
+    mse: Option<Arc<MseShared>>,
 }
 
 impl PlayerInner {
@@ -197,7 +205,7 @@ impl PlayerInner {
     }
 
     pub fn set_playback_rate(&mut self, playback_rate: f64) -> Result<(), PlayerError> {
-        if self.stream_type != StreamType::Seekable {
+        if self.stream_type == StreamType::Stream {
             return Err(PlayerError::NonSeekableStream);
         }
 
@@ -261,6 +269,10 @@ impl PlayerInner {
     }
 
     pub fn end_of_stream(&mut self) -> Result<(), PlayerError> {
+        if let Some(ref mse) = self.mse {
+            mse.update(|engine| engine.set_ended(true));
+            return Ok(());
+        }
         match self.source {
             Some(ref mut source) => {
                 if let PlayerSource::Seekable(source) = source {
@@ -277,7 +289,7 @@ impl PlayerInner {
     }
 
     pub fn seek(&mut self, time: f64) -> Result<(), PlayerError> {
-        if self.stream_type != StreamType::Seekable {
+        if self.stream_type == StreamType::Stream {
             return Err(PlayerError::NonSeekableStream);
         }
         if let Some(ref metadata) = self.last_metadata &&
@@ -326,6 +338,10 @@ impl PlayerInner {
     }
 
     pub fn buffered(&self) -> Vec<Range<f64>> {
+        if let Some(ref mse) = self.mse {
+            return to_ranges(mse.lock().media_buffered());
+        }
+
         let mut buffered_ranges = vec![];
 
         let Some(duration) = self
@@ -361,6 +377,29 @@ impl PlayerInner {
     }
 
     pub fn seekable(&self) -> Vec<Range<f64>> {
+        if let Some(ref mse) = self.mse {
+            let (duration, buffered) = {
+                let engine = mse.lock();
+                (engine.duration(), engine.media_buffered())
+            };
+            return match duration {
+                Some(duration) if duration != Time::MAX => vec![Range {
+                    start: 0.0,
+                    end: time_to_seconds(duration),
+                }],
+                // MSE: +Infinity duration seeks within [0, highest buffered end].
+                Some(_) => buffered
+                    .last()
+                    .map(|&(_, end)| Range {
+                        start: 0.0,
+                        end: time_to_seconds(end),
+                    })
+                    .into_iter()
+                    .collect(),
+                None => to_ranges(buffered),
+            };
+        }
+
         // if the servosrc is seekable, we should return the duration of the media
         if let Some(metadata) = self.last_metadata.as_ref() &&
             metadata.is_seekable &&
@@ -416,6 +455,41 @@ impl PlayerInner {
             .map_err(|_| PlayerError::SetTrackFailed)?;
         self.player.set_video_track_enabled(enabled);
         Ok(())
+    }
+}
+
+fn to_ranges(ranges: Vec<(Time, Time)>) -> Vec<Range<f64>> {
+    ranges
+        .into_iter()
+        .map(|(start, end)| Range {
+            start: time_to_seconds(start),
+            end: time_to_seconds(end),
+        })
+        .collect()
+}
+
+fn mse_error(error: EngineError) -> MseError {
+    match error {
+        EngineError::NotSupported => MseError::TypeNotSupported,
+        EngineError::UnknownSourceBuffer => MseError::UnknownSourceBuffer,
+        EngineError::Parse(error) => MseError::Parse(error.0),
+        EngineError::QuotaExceeded => MseError::QuotaExceeded,
+    }
+}
+
+fn mse_init_segment(segment: InitSegment) -> MseInitSegment {
+    MseInitSegment {
+        tracks: segment
+            .tracks
+            .into_iter()
+            .map(|track| MseTrackInfo {
+                id: track.id,
+                is_video: track.kind == servo_media_mse::TrackKind::Video,
+                codec: format!("{:?}", track.codec),
+                language: track.language,
+            })
+            .collect(),
+        duration: segment.duration.map(time_to_seconds),
     }
 }
 
@@ -480,6 +554,9 @@ pub struct GStreamerPlayer {
     /// Whether to enable download buffering. This is only enabled heuristically for some media,
     /// because it causes issues in certain situations. See <https://github.com/servo/servo/issues/23241>.
     download_buffering_enabled: AtomicBool,
+    /// The media source engine, for `StreamType::MediaSource` players.
+    #[ignore_malloc_size_of = "Shared with the media source element"]
+    mse: Option<Arc<MseShared>>,
 }
 
 /// downloadbuffer keeps the download in the user cache directory and it will
@@ -530,7 +607,24 @@ impl GStreamerPlayer {
             stream_type,
             render: Arc::new(Mutex::new(GStreamerRender::new(gl_context))),
             download_buffering_enabled: AtomicBool::new(false),
+            mse: (stream_type == StreamType::MediaSource).then(|| Arc::new(MseShared::new())),
         }
+    }
+
+    fn mse(&self) -> Result<&Arc<MseShared>, MseError> {
+        self.mse.as_ref().ok_or(MseError::Unsupported)
+    }
+
+    /// Current playback position in nanoseconds (0 before the pipeline exists).
+    fn mse_position(&self) -> Time {
+        let inner = self.inner.borrow();
+        let Some(inner) = inner.as_ref() else {
+            return 0;
+        };
+        let position = inner.lock().unwrap().player.position();
+        position
+            .and_then(|position| Time::try_from(position.nseconds()).ok())
+            .unwrap_or(0)
     }
 
     fn setup(&self) -> Result<(), PlayerError> {
@@ -674,6 +768,12 @@ impl GStreamerPlayer {
                 })?;
                 "servosrc://".to_value()
             },
+            StreamType::MediaSource => {
+                register_servo_mse_src().map_err(|error| {
+                    PlayerError::Backend(format!("servomsesrc registration error: {error:?}"))
+                })?;
+                "servomse://".to_value()
+            },
         };
         player.set_property("uri", &uri);
 
@@ -700,6 +800,7 @@ impl GStreamerPlayer {
             cat: gstreamer::DebugCategory::get("servoplayer").unwrap(),
             enough_data: Arc::new(AtomicBool::new(false)),
             seek_lock: None,
+            mse: self.mse.clone(),
         })));
 
         let inner = self.inner.borrow();
@@ -995,6 +1096,25 @@ impl GStreamerPlayer {
                         });
                         PlayerSource::Stream(media_stream_src)
                     },
+                    StreamType::MediaSource => {
+                        let Ok(mse_src) = source.dynamic_cast::<ServoMseSrc>() else {
+                            let _ = notify!(
+                                sender,
+                                Err(PlayerError::Backend(
+                                    "Source element is expected to be a ServoMseSrc".to_owned()
+                                ))
+                            );
+                            return None;
+                        };
+                        if let Some(ref mse) = inner.mse {
+                            mse_src.set_shared(mse.clone());
+                        }
+                        let sender_clone = sender.clone();
+                        is_ready_clone.call_once(|| {
+                            let _ = notify!(sender_clone, Ok(()));
+                        });
+                        PlayerSource::MediaSource(mse_src)
+                    },
                 };
 
                 inner.set_src(source);
@@ -1101,6 +1221,111 @@ impl Player for GStreamerPlayer {
 
     fn render_use_gl(&self) -> bool {
         self.render.lock().unwrap().is_gl()
+    }
+
+    fn mse_add_source_buffer(&self, type_: &str) -> Result<MseSourceBufferId, MseError> {
+        self.mse()?
+            .update(|engine| engine.add_source_buffer(type_))
+            .map_err(mse_error)
+    }
+
+    fn mse_remove_source_buffer(&self, id: MseSourceBufferId) -> Result<(), MseError> {
+        self.mse()?.update(|engine| engine.remove_source_buffer(id));
+        Ok(())
+    }
+
+    fn mse_change_type(&self, id: MseSourceBufferId, type_: &str) -> Result<(), MseError> {
+        self.mse()?
+            .update(|engine| engine.change_type(id, type_))
+            .map_err(mse_error)
+    }
+
+    fn mse_append(&self, id: MseSourceBufferId, data: Vec<u8>) -> Result<MseAppendResult, MseError> {
+        let mse = self.mse()?;
+        let position = self.mse_position();
+        let outcome = mse
+            .update(|engine| {
+                engine.evict(id, position, data.len())?;
+                engine.append(id, &data)
+            })
+            .map_err(mse_error)?;
+        Ok(MseAppendResult {
+            init_segments: outcome
+                .init_segments
+                .into_iter()
+                .map(mse_init_segment)
+                .collect(),
+            buffered: to_ranges(outcome.buffered),
+            timestamp_offset: time_to_seconds(outcome.timestamp_offset),
+            highest_end_time: outcome.highest_end_time.map(time_to_seconds),
+        })
+    }
+
+    fn mse_abort(&self, id: MseSourceBufferId) -> Result<(), MseError> {
+        self.mse()?.update(|engine| engine.abort(id));
+        Ok(())
+    }
+
+    fn mse_remove(
+        &self,
+        id: MseSourceBufferId,
+        start: f64,
+        end: f64,
+    ) -> Result<Vec<Range<f64>>, MseError> {
+        self.mse()?
+            .update(|engine| engine.remove(id, seconds_to_time(start), seconds_to_time(end)))
+            .map(to_ranges)
+            .map_err(mse_error)
+    }
+
+    fn mse_set_sequence_mode(&self, id: MseSourceBufferId, sequence: bool) -> Result<(), MseError> {
+        let mode = if sequence {
+            servo_media_mse::AppendMode::Sequence
+        } else {
+            servo_media_mse::AppendMode::Segments
+        };
+        self.mse()?
+            .update(|engine| engine.set_mode(id, mode))
+            .map_err(mse_error)
+    }
+
+    fn mse_set_timestamp_offset(&self, id: MseSourceBufferId, offset: f64) -> Result<(), MseError> {
+        self.mse()?
+            .update(|engine| engine.set_timestamp_offset(id, seconds_to_time(offset)))
+            .map_err(mse_error)
+    }
+
+    fn mse_set_append_window(
+        &self,
+        id: MseSourceBufferId,
+        start: f64,
+        end: f64,
+    ) -> Result<(), MseError> {
+        self.mse()?
+            .update(|engine| {
+                engine.set_append_window(id, seconds_to_time(start), seconds_to_time(end))
+            })
+            .map_err(mse_error)
+    }
+
+    fn mse_buffered(&self, id: MseSourceBufferId) -> Result<Vec<Range<f64>>, MseError> {
+        Ok(to_ranges(self.mse()?.lock().buffered(id)))
+    }
+
+    fn mse_set_duration(&self, duration: f64) -> Result<(), MseError> {
+        let duration = (!duration.is_nan()).then(|| seconds_to_time(duration));
+        self.mse()?.update(|engine| engine.set_duration(duration));
+        // Let GstPlay query the new duration from the source.
+        if let Some(inner) = self.inner.borrow().as_ref() {
+            let pipeline = inner.lock().unwrap().player.pipeline();
+            let _ = pipeline.post_message(gstreamer::message::DurationChanged::new());
+        }
+        Ok(())
+    }
+
+    fn mse_set_ended(&self, ended: bool) -> Result<(), MseError> {
+        self.mse()?.update(|engine| engine.set_ended(ended));
+        Ok(())
     }
 }
 
