@@ -27,6 +27,9 @@ interface URL {
 
   // https://w3c.github.io/FileAPI/#creating-revoking
   static DOMString createObjectURL(Blob blob);
+  // https://w3c.github.io/media-source/#dom-url-createobjecturl
+  // (only reachable when MediaSource is exposed, see dom_media_source_enabled)
+  static DOMString createObjectURL(MediaSource source);
   static undefined revokeObjectURL(DOMString url);
 
   USVString toJSON();

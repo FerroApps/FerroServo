@@ -96,6 +96,62 @@ pub enum StreamType {
     Stream,
     /// The stream is seekable.
     Seekable,
+    /// The media comes from a `MediaSource` (Media Source Extensions): data
+    /// arrives through the `mse_*` methods instead of `push_data`.
+    MediaSource,
+}
+
+/// Identifies a `SourceBuffer` inside one MSE player.
+pub type MseSourceBufferId = u32;
+
+/// A track announced by an MSE initialization segment.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct MseTrackInfo {
+    /// Track ID inside the byte stream.
+    pub id: u32,
+    /// `true` for video, `false` for audio.
+    pub is_video: bool,
+    /// Codec, e.g. `"H264"`, `"Vp9"`, `"Aac"`, `"Opus"`.
+    pub codec: String,
+    /// ISO 639-2 language or empty.
+    pub language: String,
+}
+
+/// An MSE initialization segment, as the DOM needs it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct MseInitSegment {
+    pub tracks: Vec<MseTrackInfo>,
+    /// Duration in seconds announced by the container, if any.
+    pub duration: Option<f64>,
+}
+
+/// Result of [`Player::mse_append`]. Times are in seconds.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct MseAppendResult {
+    /// Initialization segments completed by this append, in order.
+    pub init_segments: Vec<MseInitSegment>,
+    /// `SourceBuffer.buffered` after the append.
+    pub buffered: Vec<Range<f64>>,
+    /// `SourceBuffer.timestampOffset` after the append.
+    pub timestamp_offset: f64,
+    /// Highest presentation end time of this source buffer, if any.
+    pub highest_end_time: Option<f64>,
+}
+
+/// Errors of the `mse_*` player methods.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub enum MseError {
+    /// The player was not created with `StreamType::MediaSource`, or the
+    /// backend has no MSE support.
+    Unsupported,
+    /// `NotSupportedError`: type not supported.
+    TypeNotSupported,
+    /// Unknown source buffer id.
+    UnknownSourceBuffer,
+    /// The appended bytes are not a valid stream: run the append error algorithm.
+    Parse(String),
+    /// `QuotaExceededError`: the buffer is full even after eviction.
+    QuotaExceeded,
 }
 
 pub trait Player: Send + MediaInstance + MallocSizeOf {
@@ -133,4 +189,71 @@ pub trait Player: Send + MediaInstance + MallocSizeOf {
     fn render_use_gl(&self) -> bool;
     fn set_audio_track(&self, stream_index: i32, enabled: bool) -> Result<(), PlayerError>;
     fn set_video_track(&self, stream_index: i32, enabled: bool) -> Result<(), PlayerError>;
+
+    // Media Source Extensions. Only players created with
+    // `StreamType::MediaSource` support these; other players and backends
+    // keep the defaults, which report `MseError::Unsupported`. Times are in
+    // seconds; `f64::INFINITY` stands for +Infinity.
+
+    /// `MediaSource.addSourceBuffer(type)`.
+    fn mse_add_source_buffer(&self, _type: &str) -> Result<MseSourceBufferId, MseError> {
+        Err(MseError::Unsupported)
+    }
+    /// `MediaSource.removeSourceBuffer()`.
+    fn mse_remove_source_buffer(&self, _id: MseSourceBufferId) -> Result<(), MseError> {
+        Err(MseError::Unsupported)
+    }
+    /// `SourceBuffer.changeType(type)`.
+    fn mse_change_type(&self, _id: MseSourceBufferId, _type: &str) -> Result<(), MseError> {
+        Err(MseError::Unsupported)
+    }
+    /// Runs coded frame eviction, then the segment parser loop and coded
+    /// frame processing on `data`, synchronously.
+    fn mse_append(
+        &self,
+        _id: MseSourceBufferId,
+        _data: Vec<u8>,
+    ) -> Result<MseAppendResult, MseError> {
+        Err(MseError::Unsupported)
+    }
+    /// `SourceBuffer.abort()` (reset parser state).
+    fn mse_abort(&self, _id: MseSourceBufferId) -> Result<(), MseError> {
+        Err(MseError::Unsupported)
+    }
+    /// Coded frame removal of `[start, end)`. Returns the new `buffered`.
+    fn mse_remove(
+        &self,
+        _id: MseSourceBufferId,
+        _start: f64,
+        _end: f64,
+    ) -> Result<Vec<Range<f64>>, MseError> {
+        Err(MseError::Unsupported)
+    }
+    /// `SourceBuffer.mode`: `true` for `"sequence"`.
+    fn mse_set_sequence_mode(&self, _id: MseSourceBufferId, _sequence: bool) -> Result<(), MseError> {
+        Err(MseError::Unsupported)
+    }
+    fn mse_set_timestamp_offset(&self, _id: MseSourceBufferId, _offset: f64) -> Result<(), MseError> {
+        Err(MseError::Unsupported)
+    }
+    fn mse_set_append_window(
+        &self,
+        _id: MseSourceBufferId,
+        _start: f64,
+        _end: f64,
+    ) -> Result<(), MseError> {
+        Err(MseError::Unsupported)
+    }
+    /// `SourceBuffer.buffered`.
+    fn mse_buffered(&self, _id: MseSourceBufferId) -> Result<Vec<Range<f64>>, MseError> {
+        Err(MseError::Unsupported)
+    }
+    /// `MediaSource.duration` changed (NaN for unknown).
+    fn mse_set_duration(&self, _duration: f64) -> Result<(), MseError> {
+        Err(MseError::Unsupported)
+    }
+    /// `endOfStream()` (`true`) or the media source reopening (`false`).
+    fn mse_set_ended(&self, _ended: bool) -> Result<(), MseError> {
+        Err(MseError::Unsupported)
+    }
 }

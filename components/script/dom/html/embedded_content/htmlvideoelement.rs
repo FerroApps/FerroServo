@@ -32,6 +32,8 @@ use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 
 use crate::dom::bindings::cell::AtomicSafeBorrowMut;
 use crate::dom::bindings::codegen::Bindings::HTMLVideoElementBinding::HTMLVideoElementMethods;
+use crate::dom::bindings::codegen::Bindings::PerformanceBinding::PerformanceMethods;
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
@@ -46,6 +48,7 @@ use crate::dom::html::htmlmediaelement::{HTMLMediaElement, NetworkState, ReadySt
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeDamage, NodeTraits};
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
+use crate::dom::videoplaybackquality::VideoPlaybackQuality;
 use crate::event_loop::document_loader::{LoadBlocker, LoadType};
 use crate::fetch::fetch::RequestWithGlobalScope;
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
@@ -384,6 +387,23 @@ impl HTMLVideoElement {
 }
 
 impl HTMLVideoElementMethods<crate::DomTypeHolder> for HTMLVideoElement {
+    /// <https://w3c.github.io/media-playback-quality/#dom-htmlvideoelement-getvideoplaybackquality>
+    fn GetVideoPlaybackQuality(&self, cx: &mut JSContext) -> DomRoot<VideoPlaybackQuality> {
+        let window = self.owner_window();
+        // Step 1. Let playbackQuality be a new instance of VideoPlaybackQuality.
+        // Step 2. Set playbackQuality.creationTime to the value returned by a call to
+        // Performance.now().
+        let creation_time = *window.Performance(cx).Now();
+        // Step 3. Set playbackQuality.totalVideoFrames to the number of frames presented or
+        // dropped since the last load. Frame drops are not reported by the player, so this is
+        // the number of frames it presented.
+        let total_video_frames = self.upcast::<HTMLMediaElement>().presented_video_frames();
+        // Step 4. Set playbackQuality.droppedVideoFrames to the number of frames dropped since
+        // the last load.
+        // Step 5. Return playbackQuality.
+        VideoPlaybackQuality::new(cx, &window, creation_time, 0, total_video_frames)
+    }
+
     // <https://html.spec.whatwg.org/multipage/#dom-video-width>
     make_dimension_uint_getter!(Width, "width");
 

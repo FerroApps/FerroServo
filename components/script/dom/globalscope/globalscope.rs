@@ -122,6 +122,7 @@ use crate::dom::globalscope::listeners::{
     MessageListener, MessagePortState,
 };
 use crate::dom::idbfactory::IDBFactory;
+use crate::dom::mediasource::MediaSource;
 use crate::dom::messageport::MessagePort;
 use crate::dom::paintworkletglobalscope::PaintWorkletGlobalScope;
 use crate::dom::performance::performance::Performance;
@@ -183,6 +184,10 @@ pub(crate) struct GlobalScope {
 
     /// The blobs managed by this global, if any.
     blob_state: DomRefCell<HashMapTracedValues<BlobId, BlobInfo, FxBuildHasher>>,
+
+    /// Object URLs created for `MediaSource` objects by `URL.createObjectURL()`.
+    /// <https://w3c.github.io/media-source/#dom-url-createobjecturl>
+    media_source_urls: DomRefCell<HashMapTracedValues<String, Dom<MediaSource>, FxBuildHasher>>,
 
     /// <https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-registration-object-map>
     registration_map: DomRefCell<
@@ -428,6 +433,7 @@ impl GlobalScope {
             broadcast_channel_state: DomRefCell::new(BroadcastChannelState::UnManaged),
             constellation_interest_counts: Default::default(),
             blob_state: Default::default(),
+            media_source_urls: DomRefCell::new(HashMapTracedValues::new_fx()),
             eventtarget: EventTarget::new_inherited(),
             registration_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             indexeddb: Default::default(),
@@ -1534,6 +1540,30 @@ impl GlobalScope {
     }
 
     /// Start tracking a blob
+    /// Maps an object URL created by `URL.createObjectURL(MediaSource)` to its object.
+    pub(crate) fn register_media_source_url(&self, url: String, media_source: &MediaSource) {
+        self.media_source_urls
+            .borrow_mut()
+            .0
+            .insert(url, Dom::from_ref(media_source));
+    }
+
+    /// Removes an object URL created for a `MediaSource`. Returns whether it existed.
+    pub(crate) fn revoke_media_source_url(&self, url: &str) -> bool {
+        self.media_source_urls.borrow_mut().0.remove(url).is_some()
+    }
+
+    /// The `MediaSource` an object URL (ignoring its fragment) refers to, if any.
+    pub(crate) fn media_source_for_url(&self, url: &ServoUrl) -> Option<DomRoot<MediaSource>> {
+        let url = url.as_str();
+        let url = url.split_once('#').map_or(url, |(url, _)| url);
+        self.media_source_urls
+            .borrow()
+            .0
+            .get(url)
+            .map(|media_source| media_source.as_rooted())
+    }
+
     pub(crate) fn track_blob(&self, dom_blob: &Blob, blob_impl: BlobImpl) {
         let blob_id = blob_impl.blob_id();
 

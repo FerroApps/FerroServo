@@ -28,6 +28,7 @@ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::blob::Blob;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::mediasource::MediaSource;
 use crate::dom::url::urlhelper::UrlHelper;
 use crate::dom::url::urlsearchparams::URLSearchParams;
 
@@ -203,12 +204,26 @@ impl URLMethods<crate::DomTypeHolder> for URL {
         DOMString::from(URL::unicode_serialization_blob_url(origin.immutable(), &id))
     }
 
+    /// <https://w3c.github.io/media-source/#dom-url-createobjecturl>
+    fn CreateObjectURL_(global: &GlobalScope, source: &MediaSource) -> DOMString {
+        // Generate a new blob URL and add an entry to the blob URL store for it, mapping
+        // to source. Revoking it removes the entry again.
+        let url = URL::unicode_serialization_blob_url(global.origin().immutable(), &Uuid::new_v4());
+        global.register_media_source_url(url.clone(), source);
+        DOMString::from(url)
+    }
+
     /// <https://w3c.github.io/FileAPI/#dfn-revokeObjectURL>
     fn RevokeObjectURL(global: &GlobalScope, url: DOMString) {
         // If the value provided for the url argument is not a Blob URL OR
         // if the value provided for the url argument does not have an entry in the Blob URL Store,
         // this method call does nothing. User agents may display a message on the error console.
         let origin = global.origin().immutable().clone();
+
+        // MediaSource object URLs only live in this global.
+        if global.revoke_media_source_url(&url.str()) {
+            return;
+        }
 
         if let Ok(url) = ServoUrl::parse(&url.str()) &&
             url.fragment().is_none() &&

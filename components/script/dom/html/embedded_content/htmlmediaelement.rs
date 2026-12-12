@@ -49,6 +49,7 @@ use crate::dom::bindings::codegen::Bindings::HTMLMediaElementBinding::{
 };
 use crate::dom::bindings::codegen::Bindings::MediaErrorBinding::MediaErrorConstants::*;
 use crate::dom::bindings::codegen::Bindings::MediaErrorBinding::MediaErrorMethods;
+use crate::dom::bindings::codegen::Bindings::MediaSourceBinding::ReadyState as MediaSourceReadyState;
 use crate::dom::bindings::codegen::Bindings::NavigatorBinding::Navigator_Binding::NavigatorMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::TextTrackBinding::{
@@ -86,6 +87,7 @@ use crate::dom::html::htmlvideoelement::HTMLVideoElement;
 use crate::dom::mediaerror::MediaError;
 use crate::dom::mediafragmentparser::MediaFragmentParser;
 use crate::dom::medialist::MediaList;
+use crate::dom::mediasource::MediaSource;
 use crate::dom::mediastream::MediaStream;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeDamage, NodeTraits, UnbindContext};
@@ -287,6 +289,12 @@ pub(crate) struct HTMLMediaElement {
     /// <https://html.spec.whatwg.org/multipage/#list-of-newly-introduced-cues>
     newly_introduced_cues: DomRefCell<Vec<Dom<TextTrackCue>>>,
     shadow_tree: DomRefCell<Option<ShadowTree>>,
+    /// The `MediaSource` this element is attached to, if any.
+    /// <https://w3c.github.io/media-source/#mediasource-attach>
+    media_source: MutNullableDom<MediaSource>,
+    /// Number of video frames the player presented since the load algorithm last ran.
+    /// <https://w3c.github.io/media-playback-quality/#dom-videoplaybackquality-totalvideoframes>
+    presented_video_frames: Cell<u32>,
 }
 
 /// <https://html.spec.whatwg.org/multipage/#dom-media-networkstate>
@@ -451,6 +459,8 @@ impl HTMLMediaElement {
             position_when_time_marches_on_ran: Default::default(),
             newly_introduced_cues: Default::default(),
             shadow_tree: Default::default(),
+            media_source: Default::default(),
+            presented_video_frames: Cell::new(0),
         }
     }
 
@@ -548,6 +558,7 @@ impl HTMLMediaElement {
         if let Some(ref mut current_fetch_context) = *self.current_fetch_context.borrow_mut() {
             current_fetch_context.cancel(CancelReason::Abort);
         }
+        self.detach_media_source();
         self.reset_media_player(no_gc);
     }
 
@@ -1618,6 +1629,31 @@ impl HTMLMediaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-resource>
     fn resource_fetch_algorithm(&self, cx: &JSContext, resource: Resource) {
+        // <https://w3c.github.io/media-source/#mediasource-attach>
+        // > If the resource fetch algorithm was invoked with a media provider object that is a
+        // > MediaSource object or a URL record whose object is a MediaSource object, then let
+        // > mode be local, skip the first step in the resource fetch algorithm.
+        let resource = match resource {
+            Resource::Url(url) if pref!(dom_media_source_enabled) => {
+                match self.owner_global().media_source_for_url(&url) {
+                    Some(media_source) => Resource::MediaSource(media_source),
+                    None => Resource::Url(url),
+                }
+            },
+            resource => resource,
+        };
+
+        // > If readyState is NOT set to "closed": run the "If the media data cannot be
+        // > fetched at all, due to network errors, causing the user agent to give up trying to
+        // > fetch the resource" steps of the resource fetch algorithm's media data processing
+        // > steps list.
+        if let Resource::MediaSource(ref media_source) = resource &&
+            media_source.ready_state() != MediaSourceReadyState::Closed
+        {
+            self.media_data_processing_failure_steps(cx);
+            return;
+        }
+
         if let Err(e) = self.create_media_player(&resource) {
             error!("Create media player error {:?}", e);
             self.resource_selection_algorithm_failure_steps(cx);
@@ -1709,7 +1745,90 @@ impl HTMLMediaElement {
                     }
                 }
             },
+            Resource::MediaSource(media_source) => {
+                self.attach_media_source(&media_source);
+            },
         }
+    }
+
+    /// <https://w3c.github.io/media-source/#mediasource-attach>
+    /// => "Otherwise" (readyState is "closed")
+    fn attach_media_source(&self, media_source: &MediaSource) {
+        self.media_source.set(Some(media_source));
+
+        // Step 1. Set the media element's delaying-the-load-event-flag to false.
+        let this = Trusted::new(self);
+        let generation_id = self.generation_id.get();
+        self.owner_global()
+            .task_manager()
+            .media_element_task_source()
+            .queue(task!(media_source_stop_delaying_load_event: move |cx| {
+                let this = this.root();
+                if generation_id != this.generation_id.get() {
+                    return;
+                }
+                this.delay_load_event(cx, false);
+            }));
+
+        // Steps 2-3. Set the readyState attribute to "open" and queue a task to fire an event
+        // named sourceopen at the MediaSource.
+        let player = self.player.borrow().as_ref().cloned();
+        media_source.attach(self, player);
+
+        // Step 4. Continue the resource fetch algorithm by running the remaining "Otherwise
+        // (mode is local)" steps: media data arrives through appendBuffer(), so there is
+        // nothing to fetch. The player reports metadata and playback progress as usual.
+    }
+
+    /// <https://w3c.github.io/media-source/#mediasource-detach>
+    fn detach_media_source(&self) {
+        if let Some(media_source) = self.media_source.take() {
+            media_source.detach();
+        }
+    }
+
+    /// The HTMLMediaElement duration change algorithm, as run by the MediaSource duration
+    /// change algorithm.
+    /// <https://w3c.github.io/media-source/#duration-change-algorithm>
+    pub(crate) fn media_source_duration_changed(&self, duration: f64) {
+        if self.duration.get() == duration {
+            return;
+        }
+        self.duration.set(duration);
+
+        // <https://html.spec.whatwg.org/multipage/#offsets-into-the-media-resource:media-resource-22>
+        self.queue_media_element_task_to_fire_event(atom!("durationchange"));
+
+        // If the duration is changed such that the current playback position ends up being
+        // greater than the time of the end of the media resource, then the user agent must also
+        // seek to the time of the end of the media resource.
+        if self.current_playback_position.get() > duration {
+            self.seek(duration, /* approximate_for_speed */ false);
+        }
+    }
+
+    /// <https://w3c.github.io/media-source/#end-of-stream-algorithm>
+    /// => "If error is set to "network"" / "If error is set to "decode""
+    pub(crate) fn media_source_end_of_stream_error(&self, cx: &mut JSContext, decode: bool) {
+        if self.ready_state.get() == ReadyState::HaveNothing {
+            // => "If the HTMLMediaElement.readyState attribute equals HAVE_NOTHING": run the
+            // "If the media data cannot be fetched at all" (network) or "If the media data can
+            // be fetched but is found by inspection to be in an unsupported format" (decode)
+            // steps of the media data processing steps list.
+            self.media_data_processing_failure_steps(cx);
+        } else if decode {
+            // => Otherwise, run the "If the media data is corrupted" steps.
+            self.media_data_processing_fatal_steps(cx, MEDIA_ERR_DECODE);
+        } else {
+            // => Otherwise, run the "If the connection is interrupted after some media data
+            // has been received" steps.
+            self.media_data_processing_fatal_steps(cx, MEDIA_ERR_NETWORK);
+        }
+    }
+
+    /// Number of video frames presented since the load algorithm last ran.
+    pub(crate) fn presented_video_frames(&self) -> u32 {
+        self.presented_video_frames.get()
     }
 
     /// Queues a task to run the [dedicated media source failure steps][steps].
@@ -1770,7 +1889,7 @@ impl HTMLMediaElement {
             }));
     }
 
-    fn in_error_state(&self) -> bool {
+    pub(crate) fn in_error_state(&self) -> bool {
         self.error.get().is_some()
     }
 
@@ -1846,6 +1965,12 @@ impl HTMLMediaElement {
             self.queue_media_element_task_to_fire_event(atom!("abort"));
         }
 
+        // Step 7.3. If the media element's assigned media provider object is a MediaSource
+        // object, then detach it.
+        // Note: done before resetting the player, which the MediaSource also refers to.
+        self.detach_media_source();
+        self.presented_video_frames.set(0);
+
         // Reset the media player for any previously playing media resource (see Step 11).
         self.reset_media_player(cx.no_gc());
 
@@ -1861,8 +1986,9 @@ impl HTMLMediaElement {
                 current_fetch_context.cancel(CancelReason::Abort);
             }
 
-            // TODO Step 7.3. If the media element's assigned media provider object is a MediaSource
+            // Step 7.3. If the media element's assigned media provider object is a MediaSource
             // object, then detach it.
+            // Note: done above, before resetting the media player.
 
             // Step 7.4. Forget the media element's media-resource-specific tracks.
             self.AudioTracks(cx).clear();
@@ -2245,7 +2371,8 @@ impl HTMLMediaElement {
                     return Err(());
                 }
             },
-            _ => StreamType::Seekable,
+            Resource::MediaSource(_) => StreamType::MediaSource,
+            Resource::Url(_) => StreamType::Seekable,
         };
 
         let window = self.owner_window();
@@ -2702,12 +2829,16 @@ impl HTMLMediaElement {
         // in principle infinite), update the duration attribute to the value positive Infinity.
         // Note: The user agent will queue a media element task given the media element to fire an
         // event named durationchange at the element at this point.
-        self.duration.set(
-            metadata
-                .duration
-                .map_or(f64::INFINITY, |duration| duration.as_secs_f64()),
-        );
-        self.queue_media_element_task_to_fire_event(atom!("durationchange"));
+        // With a MediaSource attached, the duration comes from the MediaSource (see the
+        // MediaSource duration change algorithm), which already fired durationchange.
+        if self.media_source.get().is_none() {
+            self.duration.set(
+                metadata
+                    .duration
+                    .map_or(f64::INFINITY, |duration| duration.as_secs_f64()),
+            );
+            self.queue_media_element_task_to_fire_event(atom!("durationchange"));
+        }
 
         // Step 5. For video elements, set the videoWidth and videoHeight attributes, and queue a
         // media element task given the media element to fire an event named resize at the media
@@ -2777,6 +2908,11 @@ impl HTMLMediaElement {
     }
 
     fn playback_duration_changed(&self, duration: Option<Duration>) {
+        // With a MediaSource attached, only the MediaSource changes the duration.
+        if self.media_source.get().is_some() {
+            return;
+        }
+
         let duration = duration.map_or(f64::INFINITY, |duration| duration.as_secs_f64());
 
         if self.duration.get() == duration {
@@ -2801,6 +2937,9 @@ impl HTMLMediaElement {
     }
 
     fn playback_video_frame_updated(&self, no_gc: &NoGC) {
+        self.presented_video_frames
+            .set(self.presented_video_frames.get().saturating_add(1));
+
         let Some(video_element) = self.downcast::<HTMLVideoElement>() else {
             return;
         };
@@ -2970,6 +3109,10 @@ impl HTMLMediaElement {
     }
 
     fn seekable(&self) -> TimeRangesContainer {
+        if let Some(media_source) = self.media_source.get() {
+            return self.media_source_seekable(&media_source);
+        }
+
         let mut seekable = TimeRangesContainer::default();
         if let Some(ref player) = *self.player.borrow() {
             let ranges = player.lock().unwrap().seekable();
@@ -2977,6 +3120,59 @@ impl HTMLMediaElement {
                 let _ = seekable.add(range.start, range.end);
             }
         }
+        seekable
+    }
+
+    /// <https://w3c.github.io/media-source/#htmlmediaelement-extensions-seekable>
+    fn media_source_seekable(&self, media_source: &MediaSource) -> TimeRangesContainer {
+        let mut seekable = TimeRangesContainer::default();
+        let duration = media_source.duration();
+
+        // Step 1. If duration equals NaN, then return an empty TimeRanges object.
+        if duration.is_nan() {
+            return seekable;
+        }
+
+        // Step 2. If duration equals positive Infinity, then run the following steps:
+        if duration == f64::INFINITY {
+            let buffered = self
+                .player
+                .borrow()
+                .as_ref()
+                .map(|player| player.lock().unwrap().buffered())
+                .unwrap_or_default();
+            let buffered_start = buffered.iter().map(|range| range.start).reduce(f64::min);
+            let buffered_end = buffered.iter().map(|range| range.end).reduce(f64::max);
+
+            // Step 2.1. If live seekable range is not empty, then return a single range with a
+            // start time equal to the earliest start time in the union of live seekable range
+            // and the HTMLMediaElement.buffered attribute and an end time equal to the highest
+            // end time in that union.
+            let live = media_source.live_seekable_range();
+            if !live.is_empty() {
+                let mut start = live.start(0).unwrap_or(0.);
+                let mut end = live.end(live.len() - 1).unwrap_or(0.);
+                if let (Some(buffered_start), Some(buffered_end)) = (buffered_start, buffered_end) {
+                    start = start.min(buffered_start);
+                    end = end.max(buffered_end);
+                }
+                let _ = seekable.add(start, end);
+                return seekable;
+            }
+
+            // Step 2.2. If the HTMLMediaElement.buffered attribute returns an empty TimeRanges
+            // object, then return an empty TimeRanges object.
+            // Step 2.3. Return a single range with a start time of 0 and an end time equal to
+            // the highest end time reported by the HTMLMediaElement.buffered attribute.
+            if let Some(buffered_end) = buffered_end {
+                let _ = seekable.add(0., buffered_end);
+            }
+            return seekable;
+        }
+
+        // Step 3. Otherwise, return a single range with a start time of 0 and an end time equal
+        // to duration.
+        let _ = seekable.add(0., duration);
         seekable
     }
 
@@ -3533,6 +3729,8 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-duration>
     fn Duration(&self) -> f64 {
+        // With a MediaSource attached, this is the MediaSource's duration, which the
+        // MediaSource duration change algorithm keeps in sync with this element's duration.
         self.duration.get()
     }
 
@@ -3867,6 +4065,8 @@ impl MicrotaskRunnable for MediaElementMicrotask {
 enum Resource {
     Object,
     Url(ServoUrl),
+    /// <https://w3c.github.io/media-source/#mediasource-attach>
+    MediaSource(DomRoot<MediaSource>),
 }
 
 #[derive(Debug, MallocSizeOf, PartialEq)]
@@ -4403,7 +4603,13 @@ impl HTMLMediaElementEventHandler {
                 element.playback_position_changed(cx, position)
             },
             PlayerEvent::SeekData(offset, seek_lock) => {
-                element.fetch_request(cx, Some(offset), Some(seek_lock))
+                // A MediaSource player gets its data through appendBuffer(); there is
+                // nothing to fetch.
+                if element.media_source.get().is_some() {
+                    seek_lock.unlock(/* successful seek */ true);
+                } else {
+                    element.fetch_request(cx, Some(offset), Some(seek_lock))
+                }
             },
             PlayerEvent::SeekDone(position) => element.playback_seek_done(cx, position),
             PlayerEvent::StateChanged(ref state) => element.playback_state_changed(cx, state),
