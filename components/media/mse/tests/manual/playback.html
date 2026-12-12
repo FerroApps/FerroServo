@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>MSE test</title>
+<style>body{font:14px monospace;background:#fff;color:#000} video{width:320px;height:240px;background:#000} #log{white-space:pre}</style>
+</head>
+<body>
+<video id="v" muted></video>
+<div id="state"></div>
+<div id="log"></div>
+<script>
+const q = new URLSearchParams(location.search);
+const fmt = q.get('fmt') || 'mp4';
+const seekTo = parseFloat(q.get('seek') || '6');
+const stream = q.get('stream') === '1';
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const types = fmt === 'webm'
+  ? { v: 'video/webm; codecs="vp9"', a: 'audio/webm; codecs="opus"', vf: 'v.webm', af: 'a.webm' }
+  : { v: 'video/mp4; codecs="avc1.64001e"', a: 'audio/mp4; codecs="mp4a.40.2"', vf: 'v.mp4', af: 'a.mp4' };
+const logEl = document.getElementById('log');
+const t0 = performance.now();
+function log(s) { console.log('MSE ' + s); logEl.textContent += ((performance.now() - t0) / 1000).toFixed(2) + ' ' + s + '\n'; }
+function ranges(r) { let o = []; for (let i = 0; i < r.length; i++) o.push(r.start(i).toFixed(2) + '-' + r.end(i).toFixed(2)); return '[' + o.join(',') + ']'; }
+const v = document.getElementById('v');
+setInterval(() => {
+  document.getElementById('state').textContent =
+    `t=${v.currentTime.toFixed(2)} rs=${v.readyState} paused=${v.paused} dur=${v.duration} buf=${ranges(v.buffered)} ended=${v.ended}` +
+    (window.ms ? ` ms=${ms.readyState} msdur=${ms.duration}` : '') +
+    (v.getVideoPlaybackQuality ? ` frames=${v.getVideoPlaybackQuality().totalVideoFrames}` : '');
+}, 100);
+['loadedmetadata','loadeddata','canplay','canplaythrough','playing','waiting','seeking','seeked','ended','error','durationchange','pause','play','stalled']
+  .forEach(e => v.addEventListener(e, () => log('video ' + e + (e === 'error' && v.error ? ' code=' + v.error.code + ' ' + v.error.message : ''))));
+log('MediaSource=' + typeof MediaSource);
+if (typeof MediaSource === 'undefined') { log('NO MSE'); } else {
+  log('isTypeSupported v=' + MediaSource.isTypeSupported(types.v) + ' a=' + MediaSource.isTypeSupported(types.a));
+  window.ms = new MediaSource();
+  ms.addEventListener('sourceopen', async () => {
+    log('sourceopen');
+    try {
+      const sbs = [['v', types.v, types.vf], ['a', types.a, types.af]].map(([k, t, f]) => {
+        const sb = ms.addSourceBuffer(t);
+        sb.addEventListener('error', () => log(k + ' sb error'));
+        return [k, sb, f];
+      });
+      await Promise.all(sbs.map(async ([k, sb, f]) => {
+        const buf = new Uint8Array(await (await fetch(f)).arrayBuffer());
+        const chunk = 65536;
+        for (let off = 0; off < buf.length; off += chunk) {
+          await new Promise((res, rej) => {
+            sb.addEventListener('updateend', res, { once: true });
+            sb.appendBuffer(buf.subarray(off, Math.min(buf.length, off + chunk)));
+          });
+          if (stream) await sleep(250);
+          if (off === 0) v.play().then(() => log('play() resolved'), e => log('play() rejected ' + e));
+        }
+        log(k + ' appended ' + buf.length + ' bytes, buffered=' + ranges(sb.buffered));
+      }));
+      if (stream && !q.get('norm')) { await new Promise(r => { const sb = sbs[0][1]; sb.addEventListener('updateend', r, { once: true }); sb.remove(0, 3); }); log('removed 0-3, v buffered=' + ranges(sbs[0][1].buffered)); }
+      ms.endOfStream();
+      log('endOfStream, duration=' + ms.duration);
+      if (!stream) setTimeout(() => { log('seek to ' + seekTo); v.currentTime = seekTo; }, 3000);
+      setTimeout(() => log('final t=' + v.currentTime.toFixed(2) + ' ' + document.getElementById('state').textContent), 6000);
+    } catch (e) { log('EXC ' + e); }
+  });
+  ms.addEventListener('sourceended', () => log('sourceended'));
+  ms.addEventListener('sourceclose', () => log('sourceclose'));
+  v.src = URL.createObjectURL(ms);
+  if (stream && !q.get('noseek')) setTimeout(() => { log('early seek to ' + seekTo + ' buf=' + ranges(v.buffered)); v.currentTime = seekTo; }, 1500);
+  if (stream) setTimeout(() => log('final t=' + v.currentTime.toFixed(2) + ' ' + document.getElementById('state').textContent), 9000);
+}
+</script>
+</body>
+</html>

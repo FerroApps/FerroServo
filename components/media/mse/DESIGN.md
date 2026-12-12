@@ -55,3 +55,10 @@ page JS ──appendBuffer(bytes)──► script: SourceBuffer (DOM)
 | FLAC/MP3 | `audio/x-flac` / `audio/mpeg, mpegversion=1, layer=3` |
 
 Width/height/rate/channels go on the caps when known.
+
+## Testing
+
+- `cargo test -p servo-media-mse` (parsers + engine, fixtures in `tests/fixtures`).
+- `cargo test -p servo-media-gstreamer --test mse_playback` (playbin3 end to end, incl. progressive appends and seeks).
+- Manual pages in `tests/manual` for servoshell.
+- AV1 is parsed but rejected by `mime::codec_allowed_in` until its playback path is tested.

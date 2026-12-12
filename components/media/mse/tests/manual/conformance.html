@@ -1,0 +1,578 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>MSE conformance</title>
+<style>body{font:13px monospace} video{width:160px;height:120px;background:#000} #log{white-space:pre}</style>
+</head>
+<body>
+<div id="videos"></div>
+<div id="log"></div>
+<script>
+// Media Source Extensions conformance checks. Each result is a console line:
+//   MSE PASS <name>
+//   MSE FAIL <name>: <detail>
+//   MSE SKIP <name>: <reason>
+// and a final "MSE DONE pass=N fail=N skip=N".
+'use strict';
+const q = new URLSearchParams(location.search);
+const only = q.get('only');
+const logEl = document.getElementById('log');
+let passCount = 0, failCount = 0, skipCount = 0;
+function out(s) { console.log('MSE ' + s); logEl.textContent += s + '\n'; }
+function pass(name) { passCount++; out('PASS ' + name); }
+function fail(name, detail) { failCount++; out('FAIL ' + name + ': ' + detail); }
+function skip(name, why) { skipCount++; out('SKIP ' + name + ': ' + why); }
+function check(name, cond, detail) { cond ? pass(name) : fail(name, detail === undefined ? 'false' : detail); }
+function eq(name, got, want) { check(name, Object.is(got, want), 'got ' + String(got) + ', want ' + String(want)); }
+function near(name, got, want, tol = 0.15) { check(name, Math.abs(got - want) <= tol, 'got ' + got + ', want ' + want + '±' + tol); }
+function throwsName(name, fn, errName) {
+  try { fn(); fail(name, 'did not throw ' + errName); }
+  catch (e) { eq(name, e.name, errName); }
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function timeout(p, ms, what) {
+  return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout: ' + what)), ms))]);
+}
+function ranges(r) { const o = []; for (let i = 0; i < r.length; i++) o.push([r.start(i), r.end(i)]); return o; }
+function rstr(r) { return '[' + ranges(r).map(([a, b]) => a.toFixed(2) + '-' + b.toFixed(2)).join(',') + ']'; }
+function eventOnce(target, type, ms = 5000) {
+  return timeout(new Promise(r => target.addEventListener(type, r, { once: true })), ms, type);
+}
+
+// Byte stream helpers: split fMP4 into init + moof/mdat pairs, WebM into init + clusters.
+function boxes(buf) {
+  const out = []; let i = 0; const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  while (i + 8 <= buf.length) {
+    const size = dv.getUint32(i); const type = String.fromCharCode(...buf.subarray(i + 4, i + 8));
+    out.push({ type, start: i, end: i + size }); i += size;
+  }
+  return out;
+}
+function splitMp4(buf) {
+  const b = boxes(buf); const firstMoof = b.find(x => x.type === 'moof').start;
+  const media = [];
+  for (let k = 0; k < b.length; k++) if (b[k].type === 'moof') media.push(buf.subarray(b[k].start, b[k + 1].end));
+  return { init: buf.subarray(0, firstMoof), media, all: buf };
+}
+function splitWebm(buf) {
+  const id = [0x1F, 0x43, 0xB6, 0x75]; const starts = [];
+  for (let i = 0; i + 4 <= buf.length; i++)
+    if (buf[i] === id[0] && buf[i + 1] === id[1] && buf[i + 2] === id[2] && buf[i + 3] === id[3]) starts.push(i);
+  const media = starts.map((s, k) => buf.subarray(s, k + 1 < starts.length ? starts[k + 1] : buf.length));
+  return { init: buf.subarray(0, starts[0]), media, all: buf };
+}
+
+const T = {
+  mp4v: 'video/mp4; codecs="avc1.64001e"', mp4a: 'audio/mp4; codecs="mp4a.40.2"',
+  webmv: 'video/webm; codecs="vp9"', webma: 'audio/webm; codecs="opus"',
+};
+let F = {};
+const hasMp4 = () => MediaSource.isTypeSupported(T.mp4v) && MediaSource.isTypeSupported(T.mp4a);
+const hasWebm = () => MediaSource.isTypeSupported(T.webmv) && MediaSource.isTypeSupported(T.webma);
+// Default format for the generic tests: WebM (Chromium has no H.264), or ?fmt=mp4.
+let fmt = q.get('fmt');
+function V() { return fmt === 'mp4' ? F.mp4v : F.webmv; }
+function A() { return fmt === 'mp4' ? F.mp4a : F.webma; }
+function TV() { return fmt === 'mp4' ? T.mp4v : T.webmv; }
+function TA() { return fmt === 'mp4' ? T.mp4a : T.webma; }
+
+function newVideo() {
+  const v = document.createElement('video'); v.muted = true;
+  document.getElementById('videos').appendChild(v); return v;
+}
+async function openMs(v) {
+  v = v || newVideo();
+  const ms = new MediaSource();
+  const opened = eventOnce(ms, 'sourceopen');
+  v.src = URL.createObjectURL(ms);
+  await opened;
+  return { v, ms };
+}
+function append(sb, data, ms = 5000) {
+  return timeout(new Promise((res, rej) => {
+    const onErr = () => { cleanup(); rej(new Error('error event')); };
+    const onEnd = () => { cleanup(); res(); };
+    const cleanup = () => { sb.removeEventListener('updateend', onEnd); sb.removeEventListener('error', onErr); };
+    sb.addEventListener('updateend', onEnd); sb.addEventListener('error', onErr);
+    sb.appendBuffer(data);
+  }), ms, 'append');
+}
+function removeP(sb, a, b) {
+  return timeout(new Promise(res => { sb.addEventListener('updateend', res, { once: true }); sb.remove(a, b); }), 5000, 'remove');
+}
+async function appendAll(sb, split, count) {
+  await append(sb, split.init);
+  const media = count === undefined ? split.media : split.media.slice(0, count);
+  for (const m of media) await append(sb, m);
+}
+function cleanupVideo(v) { try { v.pause(); v.removeAttribute('src'); v.load(); v.remove(); } catch (e) {} }
+
+// ---------------------------------------------------------------------------
+const tests = [];
+function test(name, fn) { tests.push([name, fn]); }
+
+test('api', async () => {
+  eq('api.MediaSource', typeof MediaSource, 'function');
+  eq('api.SourceBuffer', typeof SourceBuffer, 'function');
+  eq('api.SourceBufferList', typeof SourceBufferList, 'function');
+  eq('api.canConstructInDedicatedWorker type', typeof MediaSource.canConstructInDedicatedWorker, 'boolean');
+  const ms = new MediaSource();
+  eq('api.initial readyState', ms.readyState, 'closed');
+  check('api.initial duration NaN', Number.isNaN(ms.duration), ms.duration);
+  eq('api.sourceBuffers length', ms.sourceBuffers.length, 0);
+  check('api.activeSourceBuffers is SourceBufferList', ms.activeSourceBuffers instanceof SourceBufferList);
+  throwsName('api.addSourceBuffer closed', () => ms.addSourceBuffer(TV()), 'InvalidStateError');
+  throwsName('api.endOfStream closed', () => ms.endOfStream(), 'InvalidStateError');
+  throwsName('api.duration= closed', () => { ms.duration = 5; }, 'InvalidStateError');
+  const u1 = URL.createObjectURL(ms), u2 = URL.createObjectURL(ms);
+  check('api.createObjectURL blob:', u1.startsWith('blob:'), u1);
+  check('api.createObjectURL unique', u1 !== u2, u1 + ' == ' + u2);
+  URL.revokeObjectURL(u1); URL.revokeObjectURL(u2);
+});
+
+test('isTypeSupported', async () => {
+  const table = [
+    ['video/mp4; codecs="avc1.4d401f"', true],
+    ['video/mp4; codecs="avc1.640028"', true],
+    ['video/mp4; codecs="avc1.4d401f, mp4a.40.2"', true],
+    ['video/webm; codecs="vp9"', true],
+    ['video/webm; codecs="vp9"; width=1920; height=1080; framerate=30', true],
+    ['video/webm; codecs="vp09.00.51.08.01.01.01.01.00"; width=3840; height=2160; framerate=60', true],
+    ['video/webm; codecs="vp09.00.51.08.01.01.01.01.00"', true],
+    ['audio/mp4; codecs="mp4a.40.2"', true],
+    ['audio/webm; codecs="opus"', true],
+    ['video/mp4; codecs="av01.0.05M.08"', false],
+    ['video/webm; codecs="av01.0.05M.08"', false],
+    ['video/mp4; codecs="garbage"', false],
+    ['video/garbage', false],
+    ['text/html', false],
+    ['', false],
+    ['audio/webm; codecs="vp9"', false],
+  ];
+  for (const [t, want] of table) eq('isTypeSupported ' + JSON.stringify(t), MediaSource.isTypeSupported(t), want);
+});
+
+test('addSourceBuffer', async () => {
+  const { v, ms } = await openMs();
+  eq('addSourceBuffer.readyState open', ms.readyState, 'open');
+  throwsName('addSourceBuffer empty', () => ms.addSourceBuffer(''), 'TypeError');
+  throwsName('addSourceBuffer unsupported', () => ms.addSourceBuffer('video/garbage'), 'NotSupportedError');
+  const added = eventOnce(ms.sourceBuffers, 'addsourcebuffer');
+  const sb = ms.addSourceBuffer(TV());
+  eq('addSourceBuffer.length', ms.sourceBuffers.length, 1);
+  check('addSourceBuffer.indexed getter', ms.sourceBuffers[0] === sb);
+  eq('addSourceBuffer.mode', sb.mode, 'segments');
+  eq('addSourceBuffer.updating', sb.updating, false);
+  eq('addSourceBuffer.timestampOffset', sb.timestampOffset, 0);
+  eq('addSourceBuffer.appendWindowStart', sb.appendWindowStart, 0);
+  eq('addSourceBuffer.appendWindowEnd', sb.appendWindowEnd, Infinity);
+  try { await added; pass('addSourceBuffer.addsourcebuffer event'); } catch (e) { fail('addSourceBuffer.addsourcebuffer event', e.message); }
+  eq('addSourceBuffer.active before init', ms.activeSourceBuffers.length, 0);
+  await append(sb, V().init);
+  eq('addSourceBuffer.active after init', ms.activeSourceBuffers.length, 1);
+  cleanupVideo(v);
+});
+
+test('appendEvents', async () => {
+  const { v, ms } = await openMs();
+  const sb = ms.addSourceBuffer(TV());
+  const events = [];
+  let updatingInUpdateend;
+  for (const t of ['updatestart', 'update', 'updateend', 'error', 'abort'])
+    sb.addEventListener(t, () => { events.push(t); if (t === 'updateend') updatingInUpdateend = sb.updating; });
+  const done = eventOnce(sb, 'updateend');
+  sb.appendBuffer(V().init);
+  eq('appendEvents.updating sync', sb.updating, true);
+  eq('appendEvents.no sync events', events.length, 0);
+  throwsName('appendEvents.append while updating', () => sb.appendBuffer(V().media[0]), 'InvalidStateError');
+  throwsName('appendEvents.remove while updating', () => sb.remove(0, 1), 'InvalidStateError');
+  throwsName('appendEvents.timestampOffset while updating', () => { sb.timestampOffset = 1; }, 'InvalidStateError');
+  throwsName('appendEvents.duration while updating', () => { ms.duration = 10; }, 'InvalidStateError');
+  throwsName('appendEvents.endOfStream while updating', () => ms.endOfStream(), 'InvalidStateError');
+  await done;
+  await sleep(50);
+  eq('appendEvents.order', events.join(','), 'updatestart,update,updateend');
+  eq('appendEvents.updating in updateend', updatingInUpdateend, false);
+  check('appendEvents.duration set by init', !Number.isNaN(ms.duration), ms.duration);
+  events.length = 0;
+  await append(sb, V().media[0]);
+  await sleep(50);
+  eq('appendEvents.media order', events.join(','), 'updatestart,update,updateend');
+  check('appendEvents.buffered after media', sb.buffered.length === 1 && sb.buffered.end(0) > 0.5, rstr(sb.buffered));
+  cleanupVideo(v);
+});
+
+test('appendError', async () => {
+  const { v, ms } = await openMs();
+  const sb = ms.addSourceBuffer(TV());
+  const events = [];
+  for (const t of ['updatestart', 'update', 'updateend', 'error', 'abort']) sb.addEventListener(t, () => events.push(t));
+  ms.addEventListener('sourceended', () => events.push('sourceended'));
+  const done = eventOnce(sb, 'updateend');
+  // A box / element header that no parser accepts: MP4 box size 4 (< 8), and a WebM
+  // element ID starting with a zero byte.
+  const junk = new Uint8Array(64); junk.set([0, 0, 0, 4, 0x6d, 0x6f, 0x6f, 0x66]);
+  sb.appendBuffer(junk);
+  await done.catch(() => {});
+  await sleep(100);
+  eq('appendError.events', events.join(','), 'updatestart,error,updateend,sourceended');
+  // The end of stream algorithm sets "ended"; the media element's failure steps may then
+  // detach the MediaSource (Chromium does), which closes it.
+  check('appendError.readyState', ms.readyState === 'ended' || ms.readyState === 'closed', ms.readyState);
+  cleanupVideo(v);
+});
+
+test('abort', async () => {
+  const { v, ms } = await openMs();
+  const sb = ms.addSourceBuffer(TV());
+  await append(sb, V().init);
+  // abort() while not updating: no events, append window reset.
+  sb.appendWindowStart = 1; sb.appendWindowEnd = 5;
+  const events = [];
+  for (const t of ['updatestart', 'update', 'updateend', 'error', 'abort']) sb.addEventListener(t, () => events.push(t));
+  sb.abort();
+  await sleep(50);
+  eq('abort.idle no events', events.join(','), '');
+  eq('abort.appendWindowStart reset', sb.appendWindowStart, 0);
+  eq('abort.appendWindowEnd reset', sb.appendWindowEnd, Infinity);
+  // abort() during an append.
+  sb.appendBuffer(V().media[0]);
+  sb.abort();
+  eq('abort.updating false sync', sb.updating, false);
+  await sleep(100);
+  eq('abort.during events', events.join(','), 'updatestart,abort,updateend');
+  // The source buffer is still usable afterwards.
+  events.length = 0;
+  try { await append(sb, V().init); await append(sb, V().media[1]); pass('abort.usable after'); }
+  catch (e) { fail('abort.usable after', e.message); }
+  // abort() during remove() throws.
+  sb.remove(0, 0.5);
+  throwsName('abort.during remove', () => sb.abort(), 'InvalidStateError');
+  await eventOnce(sb, 'updateend').catch(() => {});
+  ms.endOfStream();
+  throwsName('abort.ended', () => sb.abort(), 'InvalidStateError');
+  cleanupVideo(v);
+});
+
+test('remove', async () => {
+  const { v, ms } = await openMs();
+  const sb = ms.addSourceBuffer(TV());
+  throwsName('remove.duration NaN', () => sb.remove(0, 1), 'TypeError');
+  await appendAll(sb, V());
+  const full = ranges(sb.buffered);
+  check('remove.full buffered', full.length === 1 && full[0][1] > 9, rstr(sb.buffered));
+  throwsName('remove.start negative', () => sb.remove(-1, 1), 'TypeError');
+  throwsName('remove.end <= start', () => sb.remove(2, 2), 'TypeError');
+  throwsName('remove.end NaN', () => sb.remove(0, NaN), 'TypeError');
+  throwsName('remove.start > duration', () => sb.remove(ms.duration + 1, ms.duration + 2), 'TypeError');
+  v.play().catch(() => {});
+  await sleep(500);
+  const events = [];
+  for (const t of ['updatestart', 'update', 'updateend']) sb.addEventListener(t, () => events.push(t));
+  await removeP(sb, 5, 7);
+  await sleep(50);
+  eq('remove.events', events.join(','), 'updatestart,update,updateend');
+  const r = ranges(sb.buffered);
+  check('remove.gap', r.length === 2 && r[0][1] <= 5.05 && r[1][0] >= 6.95, rstr(sb.buffered));
+  await removeP(sb, 0, 3);
+  const r2 = ranges(sb.buffered);
+  check('remove.head', r2.length >= 1 && r2[0][0] >= 2.95, rstr(sb.buffered));
+  check('remove.during playback keeps playing', !v.paused && v.error === null, 'paused=' + v.paused + ' error=' + (v.error && v.error.code));
+  cleanupVideo(v);
+});
+
+test('timestampOffset', async () => {
+  const { v, ms } = await openMs();
+  const sb = ms.addSourceBuffer(TV());
+  await append(sb, V().init);
+  await append(sb, V().media[0]); await append(sb, V().media[1]);
+  const base = ranges(sb.buffered)[0];
+  await removeP(sb, 0, Infinity);
+  eq('timestampOffset.removed all', sb.buffered.length, 0);
+  sb.abort(); // WebM clusters of unknown size leave the parser inside a media segment.
+  sb.timestampOffset = 10;
+  eq('timestampOffset.value', sb.timestampOffset, 10);
+  await append(sb, V().media[0]); await append(sb, V().media[1]);
+  const r = ranges(sb.buffered);
+  check('timestampOffset.shifted', r.length === 1 && Math.abs(r[0][0] - (base[0] + 10)) < 0.05 && Math.abs(r[0][1] - (base[1] + 10)) < 0.05,
+    rstr(sb.buffered) + ' base=' + base);
+  eq('timestampOffset.unchanged by segments mode', sb.timestampOffset, 10);
+  check('timestampOffset.duration grew', ms.duration >= r[0][1] - 0.05, 'duration=' + ms.duration);
+  cleanupVideo(v);
+});
+
+test('appendWindow', async () => {
+  const { v, ms } = await openMs();
+  const sb = ms.addSourceBuffer(TV());
+  throwsName('appendWindow.start negative', () => { sb.appendWindowStart = -1; }, 'TypeError');
+  throwsName('appendWindow.end NaN', () => { sb.appendWindowEnd = NaN; }, 'TypeError');
+  sb.appendWindowEnd = 3;
+  throwsName('appendWindow.start >= end', () => { sb.appendWindowStart = 3; }, 'TypeError');
+  throwsName('appendWindow.end <= start', () => { sb.appendWindowStart = 1; sb.appendWindowEnd = 1; }, 'TypeError');
+  sb.appendWindowStart = 0;
+  await appendAll(sb, V());
+  const r = ranges(sb.buffered);
+  check('appendWindow.end trims', r.length === 1 && r[0][1] <= 3.05 && r[0][1] > 2, rstr(sb.buffered));
+  cleanupVideo(v);
+});
+
+test('sequence', async () => {
+  const { v, ms } = await openMs();
+  const sb = ms.addSourceBuffer(TV());
+  sb.mode = 'sequence';
+  eq('sequence.mode', sb.mode, 'sequence');
+  await append(sb, V().init);
+  await append(sb, V().media[5]);
+  const r1 = ranges(sb.buffered);
+  check('sequence.first segment at 0', r1.length === 1 && Math.abs(r1[0][0]) < 0.05, rstr(sb.buffered));
+  check('sequence.timestampOffset adjusted', sb.timestampOffset < -4, 'timestampOffset=' + sb.timestampOffset);
+  await append(sb, V().media[2]);
+  const r2 = ranges(sb.buffered);
+  check('sequence.second segment follows', r2.length === 1 && r2[0][1] > r1[0][1] + 0.5, rstr(sb.buffered) + ' after ' + JSON.stringify(r1));
+  cleanupVideo(v);
+});
+
+test('changeType', async () => {
+  if (!hasMp4() || !hasWebm()) { skip('changeType', 'needs both mp4 and webm'); return; }
+  const { v, ms } = await openMs();
+  const sb = ms.addSourceBuffer(T.webmv);
+  throwsName('changeType.empty', () => sb.changeType(''), 'TypeError');
+  throwsName('changeType.unsupported', () => sb.changeType('video/garbage'), 'NotSupportedError');
+  await append(sb, F.webmv.init); await append(sb, F.webmv.media[0]);
+  try {
+    sb.changeType(T.mp4v);
+    pass('changeType.call');
+    sb.timestampOffset = 1;
+    await append(sb, F.mp4v.init); await append(sb, F.mp4v.media[0]); await append(sb, F.mp4v.media[1]);
+    const r = ranges(sb.buffered);
+    check('changeType.mp4 appended', r.length >= 1 && r[r.length - 1][1] > 2.5, rstr(sb.buffered));
+  } catch (e) { fail('changeType.mp4 appended', e.name + ' ' + e.message); }
+  cleanupVideo(v);
+});
+
+test('endOfStream', async () => {
+  const { v, ms } = await openMs();
+  const sb = ms.addSourceBuffer(TV());
+  await append(sb, V().init); await append(sb, V().media[0]); await append(sb, V().media[1]);
+  ms.duration = 100;
+  const ended = eventOnce(ms, 'sourceended');
+  ms.endOfStream();
+  eq('endOfStream.readyState', ms.readyState, 'ended');
+  near('endOfStream.duration = buffered end', ms.duration, ranges(sb.buffered)[0][1], 0.05);
+  try { await ended; pass('endOfStream.sourceended'); } catch (e) { fail('endOfStream.sourceended', e.message); }
+  throwsName('endOfStream.twice', () => ms.endOfStream(), 'InvalidStateError');
+  const reopened = eventOnce(ms, 'sourceopen');
+  sb.appendBuffer(V().media[2]);
+  eq('endOfStream.append reopens', ms.readyState, 'open');
+  try { await reopened; pass('endOfStream.sourceopen again'); } catch (e) { fail('endOfStream.sourceopen again', e.message); }
+  await eventOnce(sb, 'updateend').catch(() => {});
+  check('endOfStream.appended after reopen', ranges(sb.buffered)[0][1] > 2.5, rstr(sb.buffered));
+  await append(sb, V().init); // ends the (WebM) media segment
+  ms.endOfStream();
+  const reopened2 = eventOnce(ms, 'sourceopen');
+  sb.timestampOffset = 0;
+  eq('endOfStream.timestampOffset reopens', ms.readyState, 'open');
+  await reopened2.catch(() => {});
+  cleanupVideo(v);
+});
+
+test('duration', async () => {
+  const { v, ms } = await openMs();
+  const sb = ms.addSourceBuffer(TV());
+  check('duration.NaN when open', Number.isNaN(ms.duration), ms.duration);
+  let dc = 0; v.addEventListener('durationchange', () => dc++);
+  ms.duration = 100;
+  eq('duration.ms', ms.duration, 100);
+  eq('duration.video sync', v.duration, 100);
+  await sleep(50);
+  check('duration.durationchange fired', dc >= 1, 'count=' + dc);
+  ms.duration = Infinity;
+  eq('duration.Infinity', v.duration, Infinity);
+  throwsName('duration.negative', () => { ms.duration = -1; }, 'TypeError');
+  throwsName('duration.NaN', () => { ms.duration = NaN; }, 'TypeError');
+  await appendAll(sb, V(), 3);
+  const end = ranges(sb.buffered)[0][1];
+  ms.duration = 50;
+  let threw = null;
+  try { ms.duration = 1; } catch (e) { threw = e.name; }
+  eq('duration.below buffered throws', threw, 'InvalidStateError');
+  check('duration.never below buffered', ms.duration >= end - 0.01, 'duration=' + ms.duration + ' end=' + end);
+  cleanupVideo(v);
+});
+
+test('removeSourceBuffer', async () => {
+  const { v, ms } = await openMs();
+  const sbv = ms.addSourceBuffer(TV());
+  const sba = ms.addSourceBuffer(TA());
+  await append(sbv, V().init); await append(sba, A().init);
+  eq('removeSourceBuffer.active 2', ms.activeSourceBuffers.length, 2);
+  const listEvents = [];
+  ms.sourceBuffers.addEventListener('removesourcebuffer', () => listEvents.push('sb'));
+  ms.activeSourceBuffers.addEventListener('removesourcebuffer', () => listEvents.push('active'));
+  const sbEvents = [];
+  for (const t of ['abort', 'updateend']) sba.addEventListener(t, () => sbEvents.push(t));
+  sba.appendBuffer(A().media[0]);
+  ms.removeSourceBuffer(sba);
+  eq('removeSourceBuffer.length', ms.sourceBuffers.length, 1);
+  eq('removeSourceBuffer.active length', ms.activeSourceBuffers.length, 1);
+  eq('removeSourceBuffer.updating false', sba.updating, false);
+  await sleep(100);
+  check('removeSourceBuffer.list events', listEvents.includes('sb') && listEvents.includes('active'), listEvents.join(','));
+  eq('removeSourceBuffer.abort+updateend', sbEvents.join(','), 'abort,updateend');
+  throwsName('removeSourceBuffer.again', () => ms.removeSourceBuffer(sba), 'NotFoundError');
+  throwsName('removeSourceBuffer.append removed', () => sba.appendBuffer(A().media[0]), 'InvalidStateError');
+  throwsName('removeSourceBuffer.buffered removed', () => sba.buffered, 'InvalidStateError');
+  throwsName('removeSourceBuffer.mode removed', () => { sba.mode = 'sequence'; }, 'InvalidStateError');
+  cleanupVideo(v);
+});
+
+test('detach', async () => {
+  for (const how of ['src=""', 'load()']) {
+    const { v, ms } = await openMs();
+    const sb = ms.addSourceBuffer(TV());
+    await append(sb, V().init);
+    const closed = eventOnce(ms, 'sourceclose');
+    if (how === 'src=""') v.src = ''; else { v.removeAttribute('src'); v.load(); }
+    eq('detach ' + how + ' readyState', ms.readyState, 'closed');
+    check('detach ' + how + ' duration NaN', Number.isNaN(ms.duration), ms.duration);
+    eq('detach ' + how + ' sourceBuffers', ms.sourceBuffers.length, 0);
+    try { await closed; pass('detach ' + how + ' sourceclose'); } catch (e) { fail('detach ' + how + ' sourceclose', e.message); }
+    throwsName('detach ' + how + ' append', () => sb.appendBuffer(V().media[0]), 'InvalidStateError');
+    // The MediaSource can be attached again.
+    const v2 = newVideo();
+    const opened = eventOnce(ms, 'sourceopen');
+    v2.src = URL.createObjectURL(ms);
+    try { await opened; pass('detach ' + how + ' reattach'); } catch (e) { fail('detach ' + how + ' reattach', e.message); }
+    cleanupVideo(v); cleanupVideo(v2);
+  }
+});
+
+test('attachTwice', async () => {
+  const { v, ms } = await openMs();
+  const v2 = newVideo();
+  const err = eventOnce(v2, 'error');
+  v2.src = URL.createObjectURL(ms);
+  try { await err; eq('attachTwice.error code', v2.error && v2.error.code, 4); } catch (e) { fail('attachTwice.error code', e.message); }
+  eq('attachTwice.first still open', ms.readyState, 'open');
+  cleanupVideo(v); cleanupVideo(v2);
+});
+
+test('revoke', async () => {
+  const v = newVideo();
+  const ms = new MediaSource();
+  let opened = false; ms.addEventListener('sourceopen', () => { opened = true; });
+  const url = URL.createObjectURL(ms);
+  URL.revokeObjectURL(url);
+  const err = eventOnce(v, 'error');
+  v.src = url;
+  try { await err; pass('revoke.error event'); } catch (e) { fail('revoke.error event', e.message); }
+  await sleep(100);
+  eq('revoke.no sourceopen', opened, false);
+  eq('revoke.closed', ms.readyState, 'closed');
+  cleanupVideo(v);
+});
+
+test('sourceopenAsync', async () => {
+  const v = newVideo();
+  const ms = new MediaSource();
+  let opened = false; ms.addEventListener('sourceopen', () => { opened = true; });
+  v.src = URL.createObjectURL(ms);
+  eq('sourceopenAsync.not sync', opened, false);
+  await sleep(0);
+  await eventOnce(ms, 'sourceopen').catch(() => {});
+  eq('sourceopenAsync.open', ms.readyState, 'open');
+  cleanupVideo(v);
+});
+
+test('playbackQuality', async () => {
+  const { v, ms } = await openMs();
+  if (typeof v.getVideoPlaybackQuality !== 'function') { fail('playbackQuality.exists', 'missing'); return; }
+  const qa = v.getVideoPlaybackQuality();
+  check('playbackQuality.instance', typeof VideoPlaybackQuality === 'function' && qa instanceof VideoPlaybackQuality);
+  eq('playbackQuality.creationTime type', typeof qa.creationTime, 'number');
+  check('playbackQuality.creationTime ~ now', Math.abs(qa.creationTime - performance.now()) < 1000, qa.creationTime + ' vs ' + performance.now());
+  eq('playbackQuality.dropped type', typeof qa.droppedVideoFrames, 'number');
+  eq('playbackQuality.total type', typeof qa.totalVideoFrames, 'number');
+  check('playbackQuality.total >= dropped', qa.totalVideoFrames >= qa.droppedVideoFrames);
+  check('playbackQuality.new object', v.getVideoPlaybackQuality() !== qa);
+  const sbv = ms.addSourceBuffer(TV()), sba = ms.addSourceBuffer(TA());
+  await Promise.all([appendAll(sbv, V(), 3), appendAll(sba, A(), 3)]);
+  v.play().catch(() => {});
+  await sleep(1200);
+  check('playbackQuality.frames counted', v.getVideoPlaybackQuality().totalVideoFrames > 0, v.getVideoPlaybackQuality().totalVideoFrames);
+  cleanupVideo(v);
+});
+
+test('bufferedIntersection', async () => {
+  const { v, ms } = await openMs();
+  const sbv = ms.addSourceBuffer(TV()), sba = ms.addSourceBuffer(TA());
+  await appendAll(sbv, V(), 6);
+  await appendAll(sba, A(), 4);
+  const a = ranges(sba.buffered), b = ranges(sbv.buffered);
+  const inter = [];
+  for (const [s1, e1] of a) for (const [s2, e2] of b) { const s = Math.max(s1, s2), e = Math.min(e1, e2); if (e > s) inter.push([s, e]); }
+  const got = ranges(v.buffered);
+  check('bufferedIntersection.equal', got.length === inter.length && got.every(([s, e], i) => Math.abs(s - inter[i][0]) < 0.05 && Math.abs(e - inter[i][1]) < 0.05),
+    'video=' + rstr(v.buffered) + ' a=' + rstr(sba.buffered) + ' v=' + rstr(sbv.buffered));
+  cleanupVideo(v);
+});
+
+test('seekable', async () => {
+  const { v, ms } = await openMs();
+  eq('seekable.empty NaN', v.seekable.length, 0);
+  const sb = ms.addSourceBuffer(TV());
+  await appendAll(sb, V(), 3);
+  ms.duration = 20;
+  check('seekable.[0,duration]', v.seekable.length === 1 && v.seekable.start(0) === 0 && v.seekable.end(0) === 20, rstr(v.seekable));
+  ms.duration = Infinity;
+  check('seekable.inf = buffered', v.seekable.length === 1 && v.seekable.start(0) === 0 && Math.abs(v.seekable.end(0) - ranges(sb.buffered)[0][1]) < 0.05, rstr(v.seekable));
+  ms.setLiveSeekableRange(1, 50);
+  check('seekable.live', v.seekable.length === 1 && v.seekable.start(0) <= 1 && v.seekable.end(0) === 50, rstr(v.seekable));
+  throwsName('seekable.live bad', () => ms.setLiveSeekableRange(5, 1), 'TypeError');
+  ms.clearLiveSeekableRange();
+  check('seekable.cleared', v.seekable.length === 1 && v.seekable.end(0) < 50, rstr(v.seekable));
+  cleanupVideo(v);
+});
+
+test('playAndSeek', async () => {
+  const { v, ms } = await openMs();
+  const sbv = ms.addSourceBuffer(TV()), sba = ms.addSourceBuffer(TA());
+  await Promise.all([appendAll(sbv, V()), appendAll(sba, A())]);
+  ms.endOfStream();
+  try { await v.play(); pass('playAndSeek.play'); } catch (e) { fail('playAndSeek.play', e.name); }
+  await sleep(700);
+  check('playAndSeek.time advances', v.currentTime > 0.2, 't=' + v.currentTime);
+  check('playAndSeek.readyState', v.readyState >= 3, 'rs=' + v.readyState);
+  const seeked = eventOnce(v, 'seeked', 5000);
+  v.currentTime = 6;
+  try { await seeked; near('playAndSeek.seeked time', v.currentTime, 6, 0.6); } catch (e) { fail('playAndSeek.seeked time', e.message); }
+  const ended = eventOnce(v, 'ended', 8000);
+  v.currentTime = 9.3;
+  try { await ended; check('playAndSeek.ended', v.ended); } catch (e) { fail('playAndSeek.ended', e.message + ' t=' + v.currentTime); }
+  await sleep(700);
+  check('playAndSeek.stays ended', v.ended && v.paused, 'ended=' + v.ended + ' paused=' + v.paused + ' t=' + v.currentTime);
+  near('playAndSeek.currentTime at end', v.currentTime, v.duration, 0.1);
+  const replayed = eventOnce(v, 'seeked', 5000);
+  v.play().catch(() => {});
+  try { await replayed; check('playAndSeek.replay from start', v.currentTime < 1 && !v.ended, 't=' + v.currentTime); }
+  catch (e) { fail('playAndSeek.replay from start', e.message + ' t=' + v.currentTime); }
+  cleanupVideo(v);
+});
+
+async function main() {
+  out('START ' + navigator.userAgent);
+  if (typeof MediaSource === 'undefined') { fail('api.MediaSource', 'undefined'); out('DONE'); return; }
+  const get = async f => new Uint8Array(await (await fetch(f)).arrayBuffer());
+  F = { mp4v: splitMp4(await get('v.mp4')), mp4a: splitMp4(await get('a.mp4')), webmv: splitWebm(await get('v.webm')), webma: splitWebm(await get('a.webm')) };
+  if (!fmt) fmt = hasWebm() ? 'webm' : 'mp4';
+  out('INFO fmt=' + fmt + ' mp4=' + hasMp4() + ' webm=' + hasWebm() + ' segments v=' + V().media.length + ' a=' + A().media.length);
+  for (const [name, fn] of tests) {
+    if (only && !only.split(',').includes(name)) continue;
+    try { await timeout(fn(), 15000, name); }
+    catch (e) { fail(name, 'exception ' + (e && e.name) + ': ' + (e && e.message)); }
+  }
+  out('DONE pass=' + passCount + ' fail=' + failCount + ' skip=' + skipCount);
+}
+main();
+</script>
+</body>
+</html>
