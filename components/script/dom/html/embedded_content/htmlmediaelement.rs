@@ -295,6 +295,11 @@ pub(crate) struct HTMLMediaElement {
     /// Number of video frames the player presented since the load algorithm last ran.
     /// <https://w3c.github.io/media-playback-quality/#dom-videoplaybackquality-totalvideoframes>
     presented_video_frames: Cell<u32>,
+    /// Whether a MediaSource player reported the end of the stream and nothing moved the
+    /// playback position since. While set, position updates from the player are ignored:
+    /// pausing an ended GstPlay pipeline rewinds it to 0, which must not move the media
+    /// element away from the end.
+    media_source_reached_end: Cell<bool>,
 }
 
 /// <https://html.spec.whatwg.org/multipage/#dom-media-networkstate>
@@ -461,6 +466,7 @@ impl HTMLMediaElement {
             shadow_tree: Default::default(),
             media_source: Default::default(),
             presented_video_frames: Cell::new(0),
+            media_source_reached_end: Cell::new(false),
         }
     }
 
@@ -1971,6 +1977,7 @@ impl HTMLMediaElement {
         // Note: done before resetting the player, which the MediaSource also refers to.
         self.detach_media_source();
         self.presented_video_frames.set(0);
+        self.media_source_reached_end.set(false);
 
         // Reset the media player for any previously playing media resource (see Step 11).
         self.reset_media_player(cx.no_gc());
@@ -2219,6 +2226,8 @@ impl HTMLMediaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-seek>
     fn seek(&self, time: f64, _approximate_for_speed: bool) {
+        self.media_source_reached_end.set(false);
+
         // Step 1. Set the media element's show poster flag to false.
         self.show_poster.set(false);
 
@@ -2633,6 +2642,24 @@ impl HTMLMediaElement {
             return;
         }
 
+        // With a MediaSource, the player stops at its last frame, which may lie before the
+        // duration (the MediaSource duration is the highest end time of all track buffers).
+        // The current playback position is the end of the media resource at this point.
+        if self.media_source.get().is_some() &&
+            self.direction_of_playback() == PlaybackDirection::Forwards
+        {
+            self.media_source_reached_end.set(true);
+            let duration = self.Duration();
+            if duration.is_finite() && self.current_playback_position.get() < duration {
+                let _ = self
+                    .played
+                    .borrow_mut()
+                    .add(self.current_playback_position.get(), duration);
+                self.current_playback_position.set(duration);
+                self.official_playback_position.set(duration);
+            }
+        }
+
         match self.direction_of_playback() {
             PlaybackDirection::Forwards => self.end_of_playback_in_forwards_direction(cx),
             PlaybackDirection::Backwards => self.end_of_playback_in_backwards_direction(),
@@ -3025,6 +3052,11 @@ impl HTMLMediaElement {
     fn playback_position_changed(&self, cx: &mut JSContext, position: f64) {
         // Abort the following steps of the current time update if seeking is in progress.
         if self.seeking.get() {
+            return;
+        }
+
+        // A MediaSource player that reached the end stays there until something seeks.
+        if self.media_source_reached_end.get() {
             return;
         }
 
