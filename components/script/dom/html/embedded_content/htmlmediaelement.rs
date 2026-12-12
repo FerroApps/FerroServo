@@ -510,6 +510,9 @@ impl HTMLMediaElement {
             }
         } else if is_playing &&
             !self.is_potentially_playing() &&
+            // A GStreamer player still reports "not paused" after end of stream, and pausing
+            // it then rewinds its pipeline, which would show the first buffered frame again.
+            !self.media_source_reached_end.get() &&
             let Some(ref player) = *self.player.borrow() &&
             let Err(error) = player.lock().unwrap().pause()
         {
