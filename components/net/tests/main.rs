@@ -22,6 +22,7 @@ mod http_loader;
 mod image_cache;
 mod resource_thread;
 mod subresource_integrity;
+mod timeouts;
 use std::sync::Arc;
 
 use content_security_policy as csp;

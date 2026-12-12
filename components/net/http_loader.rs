@@ -33,9 +33,10 @@ use http::{HeaderMap, Method, Request as HyperRequest, StatusCode};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::Response as HyperResponse;
-use hyper::body::{Bytes, Frame};
+use hyper::body::{Bytes, Frame, Incoming};
 use hyper::ext::ReasonPhrase;
 use hyper::header::{HeaderName, TRANSFER_ENCODING};
+use hyper_util::client::legacy::Error as HyperClientError;
 use ipc_channel::IpcError;
 use ipc_channel::ipc::{self, IpcSender};
 use ipc_channel::router::ROUTER;
@@ -85,7 +86,8 @@ use uuid::Uuid;
 
 use crate::async_runtime::spawn_task;
 use crate::connector::{
-    CertificateErrorOverrideManager, ServoClient, TlsHandshakeInfo, create_tls_config,
+    BoxedBody, CertificateErrorOverrideManager, ServoClient, TlsHandshakeInfo, create_tls_config,
+    seconds_or_none,
 };
 use crate::cookie::ServoCookie;
 use crate::cookie_storage::CookieStorage;
@@ -561,6 +563,9 @@ async fn obtain_response(
     };
 
     let method = &fetch_params.request.method;
+    // A request without a body is rebuilt and sent again once if the connection it went out on
+    // turns out to be dead, as other browsers do; see `send_request`.
+    let replayable = body_sender.is_none() && is_idempotent(method);
     let source_is_null = fetch_params
         .request
         .body
@@ -687,8 +692,9 @@ async fn obtain_response(
         .timing_info
         .set_attribute(ResourceAttribute::RequestStart);
 
-    let client_future = client
-        .request(request)
+    let replay = replayable.then(|| bodyless_copy(&request));
+    let response_timeout = seconds_or_none(pref!(network_http_response_timeout));
+    let client_future = send_request(client, request, replay, response_timeout)
         .and_then(move |res| {
             // TODO(#21271) response_start: immediately after receiving first byte of response
             #[cfg(feature = "devtools")]
@@ -742,10 +748,13 @@ async fn obtain_response(
         })
         .map_err(move |error| {
             warn!("network error: {error:?}");
-            NetworkError::from_hyper_error(
-                &error,
-                override_manager.remove_certificate_failing_verification(host.as_str()),
-            )
+            match error {
+                SendRequestError::Hyper(error) => NetworkError::from_hyper_error(
+                    &error,
+                    override_manager.remove_certificate_failing_verification(host.as_str()),
+                ),
+                SendRequestError::TimedOut(_) => NetworkError::HttpError(error.to_string()),
+            }
         });
 
     #[cfg(feature = "tracing")]
@@ -756,6 +765,102 @@ async fn obtain_response(
     #[cfg(not(feature = "tracing"))]
     {
         client_future.await
+    }
+}
+
+/// Why [`send_request`] got no response.
+#[derive(Debug)]
+pub enum SendRequestError {
+    Hyper(HyperClientError),
+    /// The response headers did not arrive within this time.
+    TimedOut(Duration),
+}
+
+impl std::fmt::Display for SendRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SendRequestError::Hyper(error) => write!(f, "{error}"),
+            SendRequestError::TimedOut(limit) => {
+                write!(f, "no response from the server within {}s", limit.as_secs())
+            },
+        }
+    }
+}
+
+/// <https://httpwg.org/specs/rfc9110.html#idempotent.methods>
+pub fn is_idempotent(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE | Method::PUT | Method::DELETE
+    )
+}
+
+/// A copy of `request` with an empty body, for [`send_request`]'s `replay`.
+pub fn bodyless_copy(request: &HyperRequest<BoxedBody>) -> HyperRequest<BoxedBody> {
+    let mut copy = HyperRequest::new(
+        http_body_util::Empty::new()
+            .map_err(|_| unreachable!())
+            .boxed(),
+    );
+    *copy.method_mut() = request.method().clone();
+    *copy.uri_mut() = request.uri().clone();
+    *copy.version_mut() = request.version();
+    *copy.headers_mut() = request.headers().clone();
+    copy
+}
+
+/// Whether a request that failed with `error` may have died with its connection rather than
+/// been refused by the server, so sending it again on a new connection can succeed: a pooled
+/// connection closed or reset under it, an HTTP/2 GOAWAY or a keep-alive ping that got no
+/// answer. A failure to open a fresh connection (DNS, refused, TLS, certificate) is not retried,
+/// and neither is a response hyper could not parse.
+fn is_retryable_after_connection_loss(error: &HyperClientError) -> bool {
+    if error.is_connect() {
+        return false;
+    }
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if let Some(hyper_error) = cause.downcast_ref::<hyper::Error>() {
+            return !(hyper_error.is_parse() || hyper_error.is_user());
+        }
+        source = cause.source();
+    }
+    true
+}
+
+/// Sends `request` and waits for the response headers, at most `response_timeout`.
+///
+/// If the connection fails under the request and `replay` is given (a copy of a request that is
+/// safe to repeat), the copy is sent once more; the pool has dropped the dead connection by then,
+/// so it goes out on another one. The time limit covers each attempt separately.
+pub async fn send_request(
+    client: &ServoClient,
+    request: HyperRequest<BoxedBody>,
+    mut replay: Option<HyperRequest<BoxedBody>>,
+    response_timeout: Option<Duration>,
+) -> Result<HyperResponse<Incoming>, SendRequestError> {
+    let mut request = request;
+    loop {
+        let attempt = client.request(request);
+        let result = match response_timeout {
+            Some(limit) => match tokio::time::timeout(limit, attempt).await {
+                Ok(result) => result,
+                Err(_) => return Err(SendRequestError::TimedOut(limit)),
+            },
+            None => attempt.await,
+        };
+        match result {
+            Ok(response) => return Ok(response),
+            Err(error) => match replay.take() {
+                Some(copy) if is_retryable_after_connection_loss(&error) => {
+                    warn!(
+                        "Connection lost before the response ({error:?}); sending the request again"
+                    );
+                    request = copy;
+                },
+                _ => return Err(SendRequestError::Hyper(error)),
+            },
+        }
     }
 }
 

@@ -393,6 +393,24 @@ pub struct Preferences {
     /// associated with multiple IP addresses, this timeout will be divided equally among
     /// each IP address.
     pub network_connection_timeout: u64,
+    /// The time in seconds a TLS (or proxy tunnel) handshake may take once the TCP connection
+    /// is established. Without it a server that accepts the connection but never answers the
+    /// handshake stalls the request forever. 0 disables the limit.
+    pub network_tls_handshake_timeout: u64,
+    /// The time in seconds to wait for the response headers after the request is sent. A
+    /// request on a connection that died silently otherwise waits for the operating system's
+    /// TCP retransmission timeout (many minutes). 0 disables the limit.
+    pub network_http_response_timeout: u64,
+    /// How often, in seconds, an HTTP/2 connection is pinged when no frame has arrived, also
+    /// while it sits idle in the pool, so a dead connection is closed instead of reused.
+    /// 0 disables the pings.
+    pub network_http2_keep_alive_interval: u64,
+    /// The time in seconds to wait for the answer to an HTTP/2 keep-alive ping before the
+    /// connection is closed.
+    pub network_http2_keep_alive_timeout: u64,
+    /// The idle time in seconds before TCP keep-alive probes are sent on a connection.
+    /// 0 disables TCP keep-alive.
+    pub network_tcp_keep_alive: u64,
     pub network_enforce_tls_enabled: bool,
     pub network_enforce_tls_localhost: bool,
     pub network_enforce_tls_onion: bool,
@@ -628,6 +646,11 @@ impl Preferences {
             media_glvideo_enabled: false,
             media_testing_enabled: false,
             network_connection_timeout: 15,
+            network_tls_handshake_timeout: 15,
+            network_http_response_timeout: 120,
+            network_http2_keep_alive_interval: 15,
+            network_http2_keep_alive_timeout: 10,
+            network_tcp_keep_alive: 30,
             network_enforce_tls_enabled: false,
             network_enforce_tls_localhost: false,
             network_enforce_tls_onion: false,

@@ -44,17 +44,66 @@ pub const ALPN_H2: &str = "h2";
 
 const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
 
+/// The time limits of the HTTP client. Without them a peer that stops answering (a server that
+/// accepts a connection but never completes the TLS handshake, or a pooled connection that a
+/// NAT or the server dropped silently) stalls a request, and with it a page load, forever.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NetworkTimeouts {
+    /// Limit for opening the TCP connection (all addresses of a host together).
+    pub connect: Duration,
+    /// Limit for the TLS or proxy-tunnel handshake once the TCP connection is open.
+    pub tls_handshake: Option<Duration>,
+    /// Interval of HTTP/2 keep-alive pings, sent also while the connection is idle in the pool.
+    pub http2_keep_alive_interval: Option<Duration>,
+    /// Time to wait for the answer to an HTTP/2 keep-alive ping.
+    pub http2_keep_alive_timeout: Duration,
+    /// Idle time before TCP keep-alive probes start.
+    pub tcp_keep_alive: Option<Duration>,
+}
+
+/// Turns a time in seconds from a preference into a limit, where 0 means "no limit".
+pub fn seconds_or_none(seconds: u64) -> Option<Duration> {
+    (seconds > 0).then(|| Duration::from_secs(seconds))
+}
+
+impl NetworkTimeouts {
+    /// The limits set in the `network_*` preferences.
+    pub fn from_prefs() -> Self {
+        Self {
+            connect: Duration::from_secs(pref!(network_connection_timeout)),
+            tls_handshake: seconds_or_none(pref!(network_tls_handshake_timeout)),
+            http2_keep_alive_interval: seconds_or_none(pref!(network_http2_keep_alive_interval)),
+            http2_keep_alive_timeout: Duration::from_secs(pref!(network_http2_keep_alive_timeout)),
+            tcp_keep_alive: seconds_or_none(pref!(network_tcp_keep_alive)),
+        }
+    }
+
+    /// The limit for a whole connection attempt: TCP connect, proxy tunnel and TLS handshake.
+    /// hyper's TCP connector enforces `connect` itself, so this only bounds what follows it.
+    pub fn connection_attempt(&self) -> Option<Duration> {
+        self.tls_handshake.map(|tls| self.connect + tls)
+    }
+}
+
 #[derive(Clone)]
 pub struct ServoHttpConnector {
     inner: HyperHttpConnector,
 }
 
 impl ServoHttpConnector {
-    fn new() -> ServoHttpConnector {
+    fn new(timeouts: &NetworkTimeouts) -> ServoHttpConnector {
         let mut inner = HyperHttpConnector::new();
         inner.enforce_http(false);
         inner.set_happy_eyeballs_timeout(None);
-        inner.set_connect_timeout(Some(Duration::from_secs(pref!(network_connection_timeout))));
+        inner.set_connect_timeout(Some(timeouts.connect));
+        // Probes a connection that carries nothing (a long response with a pause, or an HTTP/1
+        // connection waiting in the pool), so a peer that vanished is noticed in about a minute
+        // instead of hours.
+        inner.set_keepalive(timeouts.tcp_keep_alive);
+        if timeouts.tcp_keep_alive.is_some() {
+            inner.set_keepalive_interval(Some(Duration::from_secs(10)));
+            inner.set_keepalive_retries(Some(3));
+        }
         ServoHttpConnector { inner }
     }
 }
@@ -105,17 +154,22 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 #[derive(Clone)]
 pub struct InstrumentedConnector<T> {
     inner: HyperRustlsHttpsConnector<T>,
+    /// Limit for the whole connection attempt, see [`NetworkTimeouts::connection_attempt`].
+    attempt_timeout: Option<Duration>,
 }
 
 impl<T> InstrumentedConnector<T> {
-    fn new(inner: HyperRustlsHttpsConnector<T>) -> Self {
-        Self { inner }
+    fn new(inner: HyperRustlsHttpsConnector<T>, attempt_timeout: Option<Duration>) -> Self {
+        Self {
+            inner,
+            attempt_timeout,
+        }
     }
 }
 
 impl<T> From<HyperRustlsHttpsConnector<T>> for InstrumentedConnector<T> {
     fn from(inner: HyperRustlsHttpsConnector<T>) -> Self {
-        Self::new(inner)
+        Self::new(inner, None)
     }
 }
 
@@ -291,8 +345,18 @@ where
 
     fn call(&mut self, dst: Destination) -> Self::Future {
         let future = self.inner.call(dst);
+        let attempt_timeout = self.attempt_timeout;
         Box::pin(async move {
-            let stream = future.await.map_err(|error| -> BoxError { error })?;
+            let stream = match attempt_timeout {
+                Some(limit) => tokio::time::timeout(limit, future).await.map_err(|_| {
+                    BoxError::from(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("connection handshake timed out after {}s", limit.as_secs()),
+                    ))
+                })?,
+                None => future.await,
+            }
+            .map_err(|error| -> BoxError { error })?;
             Ok(InstrumentedStream::from_maybe_https_stream(stream))
         })
     }
@@ -618,13 +682,13 @@ pub struct ProxyConnector {
 }
 
 impl ProxyConnector {
-    fn new() -> Self {
+    fn new(timeouts: &NetworkTimeouts) -> Self {
         let matcher_builder = hyper_util::client::proxy::matcher::Matcher::builder()
             .http(servo_config::pref!(network_http_proxy_uri))
             .https(servo_config::pref!(network_https_proxy_uri))
             .no(servo_config::pref!(network_http_no_proxy));
         ProxyConnector {
-            client: ServoHttpConnector::new(),
+            client: ServoHttpConnector::new(timeouts),
             matcher: std::sync::Arc::new(matcher_builder.build()),
         }
     }
@@ -668,14 +732,31 @@ impl Service<Destination> for ProxyConnector {
 pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
 
 pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+    create_http_client_with_timeouts(tls_config, NetworkTimeouts::from_prefs())
+}
+
+/// Like [`create_http_client`], with explicit time limits instead of the preferences.
+pub fn create_http_client_with_timeouts(
+    tls_config: TlsConfig,
+    timeouts: NetworkTimeouts,
+) -> ServoClient {
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls_config)
         .https_or_http()
         .enable_http1()
         .enable_http2()
-        .wrap_connector(ProxyConnector::new());
+        .wrap_connector(ProxyConnector::new(&timeouts));
 
-    Client::builder(TokioExecutor {})
+    let mut builder = Client::builder(TokioExecutor {});
+    if let Some(interval) = timeouts.http2_keep_alive_interval {
+        // Without pings a pooled HTTP/2 connection that died silently (NAT timeout, network
+        // change, server gone) looks healthy, and every request multiplexed on it waits forever.
+        builder
+            .http2_keep_alive_interval(interval)
+            .http2_keep_alive_timeout(timeouts.http2_keep_alive_timeout)
+            .http2_keep_alive_while_idle(true);
+    }
+    builder
         .http1_title_case_headers(true)
         // The default 16 KiB size is insufficient for certain sites like YouTube
         .http2_max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
@@ -688,5 +769,8 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
         // limit controls the maximum idle connections per host, which we still don't want to grow
         // without bound.
         .pool_max_idle_per_host(6)
-        .build(InstrumentedConnector::from(connector))
+        .build(InstrumentedConnector::new(
+            connector,
+            timeouts.connection_attempt(),
+        ))
 }
