@@ -37,9 +37,9 @@ fn have_elements(names: &[&str]) -> bool {
 /// Buffer timestamps (ns) that reached a sink.
 type Seen = Arc<Mutex<Vec<u64>>>;
 
-fn counting_sink(seen: &Seen) -> gstreamer::Element {
+fn counting_sink(seen: &Seen, sync: bool) -> gstreamer::Element {
     let sink = gstreamer::ElementFactory::make("fakesink")
-        .property("sync", false)
+        .property("sync", sync)
         .property("signal-handoffs", true)
         .build()
         .expect("fakesink");
@@ -64,14 +64,19 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_sync(false)
+    }
+
+    /// `sync`: sinks follow the pipeline clock, as in real playback.
+    fn with_sync(sync: bool) -> Self {
         gstreamer::init().expect("gstreamer init");
         register_servo_mse_src().expect("register servomsesrc");
         let shared = Arc::new(MseShared::new());
         let (video, audio) = (Seen::default(), Seen::default());
         let playbin = gstreamer::ElementFactory::make("playbin3")
             .property("uri", "servomse://")
-            .property("video-sink", counting_sink(&video))
-            .property("audio-sink", counting_sink(&audio))
+            .property("video-sink", counting_sink(&video, sync))
+            .property("audio-sink", counting_sink(&audio, sync))
             .build()
             .expect("playbin3");
         let shared_ = shared.clone();
@@ -267,4 +272,69 @@ fn mp4_opus_plays_to_end() {
     assert!(!audio.is_empty(), "no opus decoded");
     // 100 frames of 20 ms.
     assert!(audio.iter().copied().max().unwrap_or(0) + SECOND / 5 >= 2 * SECOND);
+}
+
+/// Plays while data still arrives, as pages do: only the first chunk of
+/// each source buffer is there when playback starts, the rest follows in
+/// chunks while the clock runs. Sinks are clock-synced.
+fn progressive(video_type: &str, video: &[u8], audio_type: &str, audio: &[u8], chunk: usize) {
+    let harness = Harness::with_sync(true);
+    let video_id = harness.add(video_type);
+    let audio_id = harness.add(audio_type);
+    harness.append(video_id, &video[..chunk.min(video.len())]);
+    harness.append(audio_id, &audio[..chunk.min(audio.len())]);
+    harness.set_state(gstreamer::State::Playing);
+
+    let shared = harness.shared.clone();
+    let (video, audio) = (video.to_vec(), audio.to_vec());
+    let feeder = std::thread::spawn(move || {
+        let (mut v, mut a) = (chunk, chunk);
+        while v < video.len() || a < audio.len() {
+            std::thread::sleep(Duration::from_millis(100));
+            for (id, data, off) in [(video_id, &video, &mut v), (audio_id, &audio, &mut a)] {
+                if *off < data.len() {
+                    let end = (*off + chunk).min(data.len());
+                    shared
+                        .update(|engine| engine.append(id, &data[*off..end]))
+                        .expect("append");
+                    *off = end;
+                }
+            }
+        }
+        shared.update(|engine| engine.set_ended(true));
+    });
+    harness.wait_for(gstreamer::MessageType::Eos);
+    let _ = feeder.join();
+    let (video, audio) = harness.take();
+    let last = |seen: &[u64]| seen.iter().copied().max().unwrap_or(0);
+    assert!(last(&video) + SECOND / 5 >= 19 * SECOND / 10, "video stalled at {}", last(&video));
+    assert!(last(&audio) + SECOND / 5 >= 9 * SECOND / 10, "audio stalled at {}", last(&audio));
+}
+
+#[test]
+fn progressive_mp4_plays_while_appending() {
+    if !have_elements(&["playbin3", "avdec_h264", "avdec_aac", "h264parse"]) {
+        return;
+    }
+    progressive(
+        r#"video/mp4; codecs="avc1.42E01E""#,
+        &fixture("h264.mp4"),
+        r#"audio/mp4; codecs="mp4a.40.2""#,
+        &fixture("aac.mp4"),
+        2048,
+    );
+}
+
+#[test]
+fn progressive_webm_plays_while_appending() {
+    if !have_elements(&["playbin3", "vp9dec", "opusdec"]) {
+        return;
+    }
+    progressive(
+        r#"video/webm; codecs="vp9""#,
+        &fixture("webm-vp9.webm"),
+        r#"audio/webm; codecs="opus""#,
+        &fixture("webm-opus.webm"),
+        1024,
+    );
 }
