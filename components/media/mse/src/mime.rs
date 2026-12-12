@@ -54,14 +54,14 @@ pub fn codec_allowed_in(format: ByteStreamFormat, codec: Codec) -> bool {
         ),
         ByteStreamFormat::Mp4 => matches!(
             codec,
-            Codec::H264 |
-                Codec::H265 |
-                Codec::Vp9 |
-                Codec::Av1 |
-                Codec::Aac |
-                Codec::Opus |
-                Codec::Flac |
-                Codec::Mp3
+            Codec::H264
+                | Codec::H265
+                | Codec::Vp9
+                | Codec::Av1
+                | Codec::Aac
+                | Codec::Opus
+                | Codec::Flac
+                | Codec::Mp3
         ),
     }
 }

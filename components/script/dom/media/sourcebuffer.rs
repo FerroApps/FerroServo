@@ -296,8 +296,8 @@ impl SourceBuffer {
     /// <https://w3c.github.io/media-source/#sourcebuffer-append-error>
     fn append_error(&self, cx: &mut JSContext, media_source: &MediaSource) {
         // Step 1. Run the reset parser state algorithm.
-        if let Some(player) = media_source.player() &&
-            let Err(error) = player.lock().unwrap().mse_abort(self.id)
+        if let Some(player) = media_source.player()
+            && let Err(error) = player.lock().unwrap().mse_abort(self.id)
         {
             warn!("Could not reset the parser state: {error:?}");
         }

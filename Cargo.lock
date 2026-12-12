@@ -9052,6 +9052,7 @@ dependencies = [
  "servo-media-gstreamer-render",
  "servo-media-gstreamer-render-android",
  "servo-media-gstreamer-render-unix",
+ "servo-media-mse",
  "servo-media-player",
  "servo-media-streams",
  "servo-media-traits",
@@ -9095,6 +9096,13 @@ dependencies = [
  "servo-malloc-size-of",
  "servo-media-gstreamer-render",
  "servo-media-player",
+]
+
+[[package]]
+name = "servo-media-mse"
+version = "0.9.0"
+dependencies = [
+ "log",
 ]
 
 [[package]]
@@ -9518,6 +9526,7 @@ dependencies = [
  "servo-layout-api",
  "servo-malloc-size-of",
  "servo-media",
+ "servo-media-mse",
  "servo-media-thread",
  "servo-metrics",
  "servo-net-traits",

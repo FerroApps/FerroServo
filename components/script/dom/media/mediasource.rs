@@ -192,8 +192,8 @@ impl MediaSource {
 
         // Step 1. Set the readyState attribute of the parent media source to "open"
         self.ready_state.set(ReadyState::Open);
-        if let Some(player) = self.player() &&
-            let Err(error) = player.lock().unwrap().mse_set_ended(false)
+        if let Some(player) = self.player()
+            && let Err(error) = player.lock().unwrap().mse_set_ended(false)
         {
             warn!("Could not reopen the media source: {error:?}");
         }
@@ -244,8 +244,8 @@ impl MediaSource {
 
         // Step 5. Update duration to new duration.
         self.duration.set(new_duration);
-        if let Some(player) = self.player() &&
-            let Err(error) = player.lock().unwrap().mse_set_duration(new_duration)
+        if let Some(player) = self.player()
+            && let Err(error) = player.lock().unwrap().mse_set_duration(new_duration)
         {
             warn!("Could not set the media source duration: {error:?}");
         }
@@ -281,8 +281,8 @@ impl MediaSource {
                 }
 
                 // Step 3.2. Notify the media element that it now has all of the media data.
-                if let Some(player) = self.player() &&
-                    let Err(error) = player.lock().unwrap().mse_set_ended(true)
+                if let Some(player) = self.player()
+                    && let Err(error) = player.lock().unwrap().mse_set_ended(true)
                 {
                     warn!("Could not end the media source: {error:?}");
                 }
@@ -474,8 +474,8 @@ impl MediaSourceMethods<crate::DomTypeHolder> for MediaSource {
         source_buffer.set_removed();
 
         // Step 11. Destroy all resources for sourceBuffer.
-        if let Some(player) = self.player() &&
-            let Err(error) = player
+        if let Some(player) = self.player()
+            && let Err(error) = player
                 .lock()
                 .unwrap()
                 .mse_remove_source_buffer(source_buffer.id())
@@ -558,6 +558,6 @@ pub(crate) fn is_type_supported(type_: &str) -> bool {
     // Step 5. If the MediaSource does not support the specified combination of media type,
     // media subtype, and codecs then return false.
     // Step 6. Return true.
-    mime::parse_type(type_).is_some() &&
-        ServoMedia::get().can_play_type(type_) != SupportsMediaType::No
+    mime::parse_type(type_).is_some()
+        && ServoMedia::get().can_play_type(type_) != SupportsMediaType::No
 }

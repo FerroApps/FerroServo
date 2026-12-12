@@ -45,8 +45,8 @@ fn counting_sink(seen: &Seen) -> gstreamer::Element {
         .expect("fakesink");
     let seen = seen.clone();
     sink.connect("handoff", false, move |args| {
-        if let Ok(buffer) = args[1].get::<gstreamer::Buffer>() &&
-            let Some(pts) = buffer.pts()
+        if let Ok(buffer) = args[1].get::<gstreamer::Buffer>()
+            && let Some(pts) = buffer.pts()
         {
             seen.lock().unwrap().push(pts.nseconds());
         }
@@ -148,11 +148,20 @@ impl Drop for Harness {
 const SECOND: u64 = 1_000_000_000;
 
 /// Plays to EOS, then seeks to `seek_to` and plays to EOS again.
-fn play_and_seek(harness: &Harness, expect_video: bool, expect_audio: bool, end: u64, seek_to: u64) {
+fn play_and_seek(
+    harness: &Harness,
+    expect_video: bool,
+    expect_audio: bool,
+    end: u64,
+    seek_to: u64,
+) {
     harness.set_state(gstreamer::State::Playing);
     harness.wait_for(gstreamer::MessageType::Eos);
     let (video, audio) = harness.take();
-    for (expected, seen, what) in [(expect_video, &video, "video"), (expect_audio, &audio, "audio")] {
+    for (expected, seen, what) in [
+        (expect_video, &video, "video"),
+        (expect_audio, &audio, "audio"),
+    ] {
         if !expected {
             continue;
         }
@@ -160,7 +169,10 @@ fn play_and_seek(harness: &Harness, expect_video: bool, expect_audio: bool, end:
         let first = seen.iter().copied().min().unwrap_or(u64::MAX);
         let last = seen.iter().copied().max().unwrap_or(0);
         assert!(first < SECOND / 5, "{what} starts late: {first}");
-        assert!(last + SECOND / 5 >= end, "{what} stopped early: {last} < {end}");
+        assert!(
+            last + SECOND / 5 >= end,
+            "{what} stopped early: {last} < {end}"
+        );
     }
 
     // Sinks that reached EOS pause without prerolling (no async-done).
@@ -180,7 +192,10 @@ fn play_and_seek(harness: &Harness, expect_video: bool, expect_audio: bool, end:
     harness.set_state(gstreamer::State::Playing);
     harness.wait_for(gstreamer::MessageType::Eos);
     let (video, audio) = harness.take();
-    for (expected, seen, what) in [(expect_video, &video, "video"), (expect_audio, &audio, "audio")] {
+    for (expected, seen, what) in [
+        (expect_video, &video, "video"),
+        (expect_audio, &audio, "audio"),
+    ] {
         if !expected {
             continue;
         }
@@ -253,4 +268,3 @@ fn mp4_opus_plays_to_end() {
     // 100 frames of 20 ms.
     assert!(audio.iter().copied().max().unwrap_or(0) + SECOND / 5 >= 2 * SECOND);
 }
-

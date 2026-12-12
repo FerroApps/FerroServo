@@ -35,9 +35,7 @@ use std::thread::JoinHandle;
 use glib::subclass::prelude::*;
 use gstreamer::prelude::*;
 use gstreamer::subclass::prelude::*;
-use servo_media_mse::{
-    Codec, CodedFrame, MediaSourceEngine, Time, TrackInfo, TrackKind, TrackRef,
-};
+use servo_media_mse::{Codec, CodedFrame, MediaSourceEngine, Time, TrackInfo, TrackKind, TrackRef};
 use url::Url;
 
 static CAT: LazyLock<gstreamer::DebugCategory> = LazyLock::new(|| {
@@ -176,9 +174,9 @@ fn flac_headers(data: &[u8]) -> Option<Vec<gstreamer::Buffer>> {
     let mut headers = vec![header_buffer(b"fLaC")];
     let mut pos = 0;
     while pos + 4 <= blocks.len() {
-        let len = (usize::from(blocks[pos + 1]) << 16) |
-            (usize::from(blocks[pos + 2]) << 8) |
-            usize::from(blocks[pos + 3]);
+        let len = (usize::from(blocks[pos + 1]) << 16)
+            | (usize::from(blocks[pos + 2]) << 8)
+            | usize::from(blocks[pos + 3]);
         let end = (pos + 4 + len).min(blocks.len());
         headers.push(header_buffer(&blocks[pos..end]));
         let last = blocks[pos] & 0x80 != 0;
@@ -386,11 +384,10 @@ fn next_work(engine: &MediaSourceEngine, track: &Track) -> Option<Work> {
             None => return eos(&mut feed),
         },
         Cursor::Seek(time) => {
-            let covered = ended ||
-                buffer
-                    .buffered()
-                    .iter()
-                    .any(|&(start, end)| start <= time.saturating_add(SEEK_TOLERANCE) && time < end);
+            let covered = ended
+                || buffer.buffered().iter().any(|&(start, end)| {
+                    start <= time.saturating_add(SEEK_TOLERANCE) && time < end
+                });
             if !covered {
                 return None;
             }
@@ -653,9 +650,18 @@ mod imp {
                     return true;
                 }
                 state.last_seek = Some(event.seqnum());
-                state.tracks.iter().map(|track| track.appsrc.clone()).collect()
+                state
+                    .tracks
+                    .iter()
+                    .map(|track| track.appsrc.clone())
+                    .collect()
             };
-            gstreamer::debug!(CAT, imp = self, "seeking {} tracks: {event:?}", appsrcs.len());
+            gstreamer::debug!(
+                CAT,
+                imp = self,
+                "seeking {} tracks: {event:?}",
+                appsrcs.len()
+            );
             let mut handled = false;
             for appsrc in appsrcs {
                 handled |= appsrc.send_event(event.clone());
@@ -709,11 +715,19 @@ mod imp {
                     let (template, name, stream_type) = match info.kind {
                         TrackKind::Video => {
                             videos += 1;
-                            ("video_%u", format!("video_{}", videos - 1), gstreamer::StreamType::VIDEO)
+                            (
+                                "video_%u",
+                                format!("video_{}", videos - 1),
+                                gstreamer::StreamType::VIDEO,
+                            )
                         },
                         TrackKind::Audio => {
                             audios += 1;
-                            ("audio_%u", format!("audio_{}", audios - 1), gstreamer::StreamType::AUDIO)
+                            (
+                                "audio_%u",
+                                format!("audio_{}", audios - 1),
+                                gstreamer::StreamType::AUDIO,
+                            )
                         },
                     };
                     let stream_id = format!(
@@ -741,8 +755,8 @@ mod imp {
                     .block(false)
                     .automatic_eos(false)
                     .build();
-                if let Some(duration) = duration &&
-                    appsrc.find_property("duration").is_some()
+                if let Some(duration) = duration
+                    && appsrc.find_property("duration").is_some()
                 {
                     appsrc.set_property("duration", duration);
                 }
@@ -764,31 +778,35 @@ mod imp {
                 let collection = gstreamer::StreamCollection::builder(Some(&stream_id))
                     .stream(stream.clone())
                     .build();
-                src_pad.add_probe(gstreamer::PadProbeType::EVENT_DOWNSTREAM, move |pad, info| {
-                    let Some(gstreamer::PadProbeData::Event(event)) = &info.data else {
-                        return gstreamer::PadProbeReturn::Ok;
-                    };
-                    if let gstreamer::EventView::Caps(_) = event.view() &&
-                        pad.sticky_event::<gstreamer::event::StreamCollection>(0)
-                            .is_none()
-                    {
-                        // Sticky events go out in type order: the collection
-                        // follows the segment, before the first buffer.
-                        let _ = pad.store_sticky_event(
-                            &gstreamer::event::StreamCollection::new(&collection),
-                        );
-                    }
-                    if let gstreamer::EventView::StreamStart(start) = event.view() {
-                        let event = gstreamer::event::StreamStart::builder(&stream_id)
-                            .group_id(group_id)
-                            .flags(start.stream_flags())
-                            .stream(stream.clone())
-                            .seqnum(event.seqnum())
-                            .build();
-                        info.data = Some(gstreamer::PadProbeData::Event(event));
-                    }
-                    gstreamer::PadProbeReturn::Ok
-                });
+                src_pad.add_probe(
+                    gstreamer::PadProbeType::EVENT_DOWNSTREAM,
+                    move |pad, info| {
+                        let Some(gstreamer::PadProbeData::Event(event)) = &info.data else {
+                            return gstreamer::PadProbeReturn::Ok;
+                        };
+                        if let gstreamer::EventView::Caps(_) = event.view()
+                            && pad
+                                .sticky_event::<gstreamer::event::StreamCollection>(0)
+                                .is_none()
+                        {
+                            // Sticky events go out in type order: the collection
+                            // follows the segment, before the first buffer.
+                            let _ = pad.store_sticky_event(
+                                &gstreamer::event::StreamCollection::new(&collection),
+                            );
+                        }
+                        if let gstreamer::EventView::StreamStart(start) = event.view() {
+                            let event = gstreamer::event::StreamStart::builder(&stream_id)
+                                .group_id(group_id)
+                                .flags(start.stream_flags())
+                                .stream(stream.clone())
+                                .seqnum(event.seqnum())
+                                .build();
+                            info.data = Some(gstreamer::PadProbeData::Event(event));
+                        }
+                        gstreamer::PadProbeReturn::Ok
+                    },
+                );
 
                 if let Err(error) = obj.add(&appsrc) {
                     gstreamer::warning!(CAT, imp = self, "can't add appsrc: {error}");
@@ -805,9 +823,9 @@ mod imp {
                             .unwrap_or_else(|| gstreamer::Pad::query_default(pad, parent, query))
                     })
                     .event_function(|pad, parent, event| {
-                        if let gstreamer::EventView::Seek(_) = event.view() &&
-                            let Some(element) =
-                                parent.and_then(|parent| parent.downcast_ref::<super::ServoMseSrc>())
+                        if let gstreamer::EventView::Seek(_) = event.view()
+                            && let Some(element) = parent
+                                .and_then(|parent| parent.downcast_ref::<super::ServoMseSrc>())
                         {
                             return element.imp().seek_all(event);
                         }
@@ -838,8 +856,8 @@ mod imp {
             let mut state = lock(&self.state);
             state.tracks = created;
             state.exposed = true;
-            if let Some(stop) = state.run.clone() &&
-                !stop.load(Ordering::Acquire)
+            if let Some(stop) = state.run.clone()
+                && !stop.load(Ordering::Acquire)
             {
                 state.feeders = spawn_feeders(shared, &state.tracks, &stop);
             }
@@ -962,8 +980,8 @@ mod imp {
         }
 
         fn set_uri(&self, uri: &str) -> Result<(), glib::Error> {
-            if let Ok(parsed) = Url::parse(uri) &&
-                parsed.scheme() == "servomse"
+            if let Ok(parsed) = Url::parse(uri)
+                && parsed.scheme() == "servomse"
             {
                 return Ok(());
             }

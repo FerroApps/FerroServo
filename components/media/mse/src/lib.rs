@@ -112,9 +112,7 @@ impl Codec {
     pub fn kind(self) -> TrackKind {
         match self {
             Codec::H264 | Codec::H265 | Codec::Vp8 | Codec::Vp9 | Codec::Av1 => TrackKind::Video,
-            Codec::Aac | Codec::Opus | Codec::Vorbis | Codec::Flac | Codec::Mp3 => {
-                TrackKind::Audio
-            },
+            Codec::Aac | Codec::Opus | Codec::Vorbis | Codec::Flac | Codec::Mp3 => TrackKind::Audio,
         }
     }
 }
