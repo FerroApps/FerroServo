@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "components/media/examples",
+    "components/media/mse",
     "components/svg",
     "components/xpath",
     "ffi/capi",
@@ -365,6 +366,7 @@ servo-media-gstreamer = { version = "=0.9.0", path = "components/media/backends/
 servo-media-gstreamer-render = { version = "=0.9.0", path = "components/media/backends/gstreamer/render" }
 servo-media-gstreamer-render-android = { version = "=0.9.0", path = "components/media/backends/gstreamer/render-android" }
 servo-media-gstreamer-render-unix = { version = "=0.9.0", path = "components/media/backends/gstreamer/render-unix" }
+servo-media-mse = { version = "=0.9.0", path = "components/media/mse" }
 servo-media-ohos = { version = "=0.9.0", path = "components/media/backends/ohos" }
 servo-media-player = { version = "=0.9.0", path = "components/media/player" }
 servo-media-streams = { version = "=0.9.0", path = "components/media/streams" }
