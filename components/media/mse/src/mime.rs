@@ -46,7 +46,14 @@ pub fn codec_from_string(codec: &str) -> Option<Codec> {
 }
 
 /// Whether `codec` may appear in a byte stream of `format`.
+///
+/// AV1 is parsed but not offered yet: its playback path (caps, parser,
+/// software decoder speed) is untested, and players such as YouTube prefer
+/// AV1 whenever `isTypeSupported` accepts it, so they fall back to VP9/H.264.
 pub fn codec_allowed_in(format: ByteStreamFormat, codec: Codec) -> bool {
+    if codec == Codec::Av1 {
+        return false;
+    }
     match format {
         ByteStreamFormat::WebM => matches!(
             codec,
@@ -168,6 +175,7 @@ mod tests {
         assert!(parse_type(r#"audio/mp4; codecs="avc1.4d401e""#).is_none());
         assert!(parse_type(r#"video/mp4; codecs="bogus""#).is_none());
         assert!(parse_type("text/plain").is_none());
+        assert!(parse_type(r#"video/mp4; codecs="av01.0.05M.08""#).is_none());
     }
 
     #[test]

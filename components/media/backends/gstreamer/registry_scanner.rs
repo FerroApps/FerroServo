@@ -112,6 +112,8 @@ impl GStreamerRegistryScanner {
                 self.supported_codecs.insert("vp9");
                 self.supported_codecs.insert("x-vp9");
                 self.supported_codecs.insert("vp9.0");
+                // RFC 6381 / VP9 codec strings, e.g. `vp09.00.51.08` (used by MSE players).
+                self.supported_codecs.insert("vp09*");
             }
 
             if is_opus_supported {
